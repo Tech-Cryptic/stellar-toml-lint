@@ -6,143 +6,277 @@
  * set is small and stable, and a linter that anchors run in CI benefits from a
  * dependency tree small enough to audit by eye.
  */
-import { readFile, writeFile } from 'node:fs/promises';
-import { basename, dirname, resolve } from 'node:path';
+import { mkdir, readFile, readdir, stat, writeFile } from 'node:fs/promises';
+import { parse as parseToml } from 'smol-toml';
+import { createReadStream, existsSync, readFileSync, statSync, watch } from 'node:fs';
+import { basename, dirname, join, resolve } from 'node:path';
+import { tmpdir } from 'node:os';
 import process from 'node:process';
+import { COMPLIANCE_COMMANDS, COMPLIANCE_USAGE, runComplianceCommand } from './compliance/cli.js';
+import {
+  HorizonEffectsWatchdog,
+  FileCursorStore,
+  IncidentWebhookDispatcher as EffectsIncidentWebhookDispatcher,
+} from './horizon/effectsWatchdog.js';
+import {
+  FriendbotSandboxHarness,
+  MainnetSafetyGuardError,
+  resolveSandboxNetwork,
+} from './horizon/friendbotSandbox.js';
+import { LedgerHashChainVerifier } from './horizon/ledgerHashChainVerifier.js';
+import { BunCompatibilityVerifier, renderBunReport } from './runtime/bunVerifier.js';
+import { TerraformHclGenerator, type TerraformCloudProvider } from './generators/terraformHcl.js';
+import { JsonRpcLintServer } from './rpc/jsonRpcServer.js';
+import { ApiCollectionExporter, type CollectionFormat } from './generators/apiCollection.js';
+import { MobileDeepLinkVerifier } from './network/mobileDeepLinkVerifier.js';
+import { TomlTimelineForensics, type TimelineFormat } from './analytics/timelineForensics.js';
+import {
+  DifferentialPrivacyAggregator,
+  formatPrivateReportText,
+  type AnchorTelemetryRecord,
+} from './analytics/differentialPrivacy.js';
+import {
+  RpcFeeVersionMatrixTester,
+  renderFeeVersionJson,
+  renderFeeVersionMarkdown,
+} from './horizon/rpcFeeVersionTester.js';
+import { AUDIT_COMMANDS, runAuditCommand } from './horizon/auditCommands.js';
 import { assertKnownRule, loadConfig } from './config.js';
-import { compareToml, formatDiff, hasBreakingChanges } from './diff.js';
+import { loadPluginRules } from './engine/ruleLoader.js';
 import { lint, lintDomain, finalize, followTomlPointers } from './lint.js';
 import { checkNetworkAccounts } from './network-checks.js';
+import { K8sIngressCertManagerAuditor } from './gitops/k8sIngressAuditor.js';
+import { ASSET_CACHE_ENV, createAssetCacheFetch } from './gitops/ciAssetCache.js';
+import {
+  CiMatrixWorkflowGenerator,
+  type CiMatrixWorkflowOptions,
+} from './gitops/ciWorkflowGenerator.js';
+import {
+  checkNetworkIsolation,
+  parseCiMatrix,
+  resolveCiEnvironment,
+} from './gitops/ciEnvironments.js';
+import {
+  buildCiReport,
+  formatCiSarif,
+  isCiEnvironmentReport,
+  type CiEnvironmentReport,
+} from './gitops/ciSarif.js';
+import { formatCiScorecard, formatEnvironmentScorecard } from './gitops/ciScorecard.js';
+import { VaultSecretEngineVerifier } from './gitops/vaultVerifier.js';
 import { checkCorsPreflight } from './network/cors-preflight.js';
-import { checkCertExpiry } from './network/cert-expiry.js';
-import { auditIpv6Reachability } from './network/ipv6-auditor.js';
-import { auditHttpVersions } from './network/http-version-auditor.js';
-import { auditBgpRoutes } from './network/bgp-route-detector.js';
-import { checkRateLimitResilience } from './network/rate-limit-tester.js';
-import { horizonUrlFor } from './network-checks.js';
-import { checkSignatureStateMachineFromDocument } from './security/signature-state-machine.js';
-import { checkSniFallback } from './security/sni-auditor.js';
-import { checkSubdomainTakeover } from './security/subdomain-takeover.js';
-import { checkPeerPortReachability } from './validators/net-probe.js';
+import { HarReplayEngine } from './network/harReplay.js';
+import { TomlInitWizard, isWizardProfile, WIZARD_PROFILES } from './init/wizard.js';
+import {
+  ObservabilityDashboardGenerator,
+  isDashboardTarget,
+  DASHBOARD_TARGETS,
+} from './generators/observabilityDashboards.js';
+import {
+  TypedConfigSchemaExporter,
+  isSchemaFormat,
+  SCHEMA_FORMATS,
+} from './generators/typedConfigSchema.js';
 import {
   formatCheckstyle,
-  formatCount,
   formatGithub,
   formatHtml,
+  formatJournald,
   formatJson,
   formatJunit,
   formatMarkdown,
   formatNdjson,
-  formatPrComment,
-  formatReadiness,
-  formatReadinessJson,
-  formatRunSummary,
   formatSarif,
-  formatSonar,
   formatSummary,
+  formatSyslog,
+  formatTableJson,
   formatText,
+  formatUnixErrorformat,
 } from './reporters.js';
-import { renderSplitDiff } from './reporters/split-diff.js';
-import { detectCommentLoss } from './cst/lossless-rewrite.js';
-import { calculateReadiness } from './readiness.js';
+import { applyFixes } from './fix.js';
+import { RuleExplainer } from './cli/ruleExplainer.js';
+import {
+  INTERACTIVE_TTY_GUIDANCE,
+  InteractiveFixReviewer,
+  assertInteractiveTTY,
+} from './cli/interactiveFixReviewer.js';
+import { RULE_CATEGORIES } from './cli/modernCompletions.js';
 import { expandGlob, hasMagic } from './glob.js';
-import { generateAnchorTestsConfig } from './integrations/anchor-tests.js';
-import { checkDisplayDecimals } from './rules/display-decimals-audit.js';
+import { checkDisplayDecimals, rpcUrlFor } from './rules/display-decimals-audit.js';
 import { checkHorizon } from './rules/horizon-check.js';
-import { checkSep3Auth } from './rules/sep3-auth.js';
 import { checkSep38 } from './rules/sep38-endpoints.js';
-import { checkCrossSepFees } from './rules/cross-sep-fee-auditor.js';
-import { checkRegulatedIssuerFlags } from './rules/regulated-flags.js';
-import { checkFixedSupplyIssuerLocks } from './rules/fixed-supply-audit.js';
-import { checkContracts } from './soroban.js';
-import { checkContractMetadata } from './soroban/contractMetadata.js';
-import { checkCorridorRouting } from './corridors/routingVerifier.js';
-import { checkHistoryArchives } from './validators/historyArchive.js';
-import { checkBridgeReserves } from './validators/bridgeReserve.js';
-import { auditTomlContractEnvMeta } from './soroban/env-meta.js';
-import { auditTomlContractParity } from './soroban/parity-verifier.js';
-import { auditTomlContractEvents } from './soroban/events.js';
-import { auditTomlContractAdmins } from './soroban/admin-auditor.js';
-import { auditTomlContractSimulation } from './soroban/simulation.js';
-import { auditTomlStorageFootprint } from './soroban/storage-footprint.js';
-import { auditTomlContractAuth } from './soroban/auth-auditor.js';
-import { checkNetworkConsistency } from './soroban/multi-network.js';
+import { checkRegulatedIssuerFlags } from './rules/currencies.js';
+import { checkContracts } from './rules/soroban.js';
+import { auditTomlAuthTree } from './soroban/auth-tree-simulator.js';
+import { auditTomlEvents } from './soroban/eventVerifier.js';
+import { AuthTreeSimulator, renderAuthTreeReport } from './soroban/authTreeSimulator.js';
+import { analyzeWasmMemory, renderMemoryHazardReport } from './soroban/wasmMemoryAnalyzer.js';
 import {
-  checkContractDependencies,
-  graphForDocument,
-  renderDependencyGraph,
-} from './soroban/dependency-graph.js';
+  auditSignatureReplay,
+  renderSignatureReplayReport,
+} from './soroban/signatureReplayAuditor.js';
 import {
-  checkContractErrorCatalogues,
-  formatContractErrorCatalogues,
-  type ContractErrorCatalogue,
-} from './soroban/errors.js';
+  contractTargetsOf,
+  ledgersToDays,
+  SorobanTtlAuditor,
+  ttlThresholdsOf,
+} from './soroban/ttlAuditor.js';
 import { checkSep6 } from './cross-sep/sep6.js';
-import { checkHistoryArchive } from './rules/history-url-check.js';
 import { checkSep10Replay } from './protocols/sep10-replay.js';
-import { verifySep10 } from './protocols/sep10.js';
-import { checkTokenBinding } from './security/token-binding.js';
-import { verifySep6Integration } from './protocols/sep6.js';
-import { verifySep31 } from './protocols/sep31.js';
-import { verifySep31Webhooks } from './protocols/sep31-webhook-verifier.js';
-import { validateSep31KycMatrix } from './protocols/sep31-kyc-matrix.js';
-import { verifySep8 } from './protocols/sep8.js';
-import { verifySep8Webhook } from './sep8/webhookCoordinator.js';
-import { verifySep38 } from './protocols/sep38.js';
-import { validateIpfsMetadata } from './validators/ipfsMetadata.js';
-import { auditTomlInstanceStorage } from './soroban/instance-storage-auditor.js';
-import { auditTomlAccountData } from './security/account-data-auditor.js';
-import { checkSep24PostMessage, verifySep24 } from './protocols/sep24.js';
-import { verifySep12 } from './protocols/sep12.js';
-import { verifySep12Deletion } from './protocols/sep12-deletion.js';
-import { verifySep30 } from './protocols/sep30.js';
-import { coordinateSep30Recovery } from './protocols/sep30-coordinator.js';
-import { verifySep24QuoteLock } from './protocols/sep24-quote-lock.js';
-import { simulateSep24Lifecycle } from './protocols/sep24-lifecycle.js';
-import { auditMultiTenantRouting } from './network/multi-tenant.js';
-import { checkCollateralGovernance } from './security/collateral-governance.js';
-import { simulateClawback } from './security/clawback-simulator.js';
-import { simulateTrustlineFreezing } from './security/trustline-simulator.js';
-import { checkHistoryPublish } from './history/publish-validator.js';
-import { checkArchiveDiff } from './history/archive-diff.js';
-import { checkBucketIntegrity } from './history/bucket-auditor.js';
-import { checkBucketStreams } from './history/bucket-stream-validator.js';
-import { checkHistoryGaps } from './history/gap-auditor.js';
-import { checkHistoryChain } from './history/chain-crawler.js';
+import { checkSep10ClientDomain } from './protocols/sep10-client-domain.js';
+import { auditQuoteBinding } from './protocols/quote-binding-auditor.js';
+import { auditKycStateMachines, renderKycDiagram } from './protocols/kycTierAuditor.js';
 import {
-  auditQuorumSets,
-  formatQuorumSummaryTable,
-  simulateQuorumBft,
-} from './validators/quorum.js';
-import { checkSplitBrain } from './validators/split-brain-solver.js';
-import { checkByzantineResilience } from './validators/byzantine-simulator.js';
-import { checkValidatorTelemetry } from './validators/telemetry-auditor.js';
+  ClawbackAuditTrailGenerator,
+  DEFAULT_HORIZON,
+  parseAsset,
+  renderClawbackJson,
+  renderClawbackMarkdown,
+} from './protocols/clawbackAuditGenerator.js';
+import { validateUnicode } from './cst/unicodeValidator.js';
+import { sortCanonical } from './cst/canonicalSortCodemod.js';
+import {
+  renderSemanticDiff,
+  renderSemanticDiffJson,
+  SemanticTomlDiffer,
+} from './cst/semanticDiffer.js';
+import { SchemaMigrationCodemod } from './cst/migrationCodemod.js';
+import type { MigrationOptions } from './cst/migrationCodemod.js';
+import { MIGRATION_RULES } from './cst/codemodRules/index.js';
+import { OrphanedKeyScanner, pruneOrphans } from './cst/orphanedKeyScanner.js';
+import type { OrphanFinding, OrphanScanOptions, PruneAction } from './cst/orphanedKeyScanner.js';
+import { formatUnifiedDiff } from './line-diff.js';
+import {
+  auditConsumerProtection,
+  renderScorecard,
+} from './protocols/consumerProtectionVerifier.js';
+import { auditSep30Recovery } from './protocols/sep30Verifier.js';
+import { verifyPromotions } from './protocols/promotionalPricingVerifier.js';
+import { verifySep38Volatility } from './protocols/sep38CircuitBreaker.js';
+import { auditSep38QuoteDiscrepancies } from './protocols/sep38Discrepancy.js';
+import { auditSep6Polling } from './protocols/sep6Polling.js';
+import { auditSep10Jwt } from './protocols/sep10JwtAuditor.js';
+import { testSep12FileUploads } from './protocols/sep12FileUpload.js';
+import { verifyFederationSrv } from './protocols/federationSrvVerifier.js';
+import {
+  renderSep31Sep12Report,
+  Sep31Sep12ConsistencyEngine,
+} from './protocols/sep31Sep12Consistency.js';
+import { auditEsgDisclosures, renderEsgReport } from './protocols/esgComplianceVerifier.js';
+import {
+  auditSep10NetworkIsolation,
+  renderSep10IsolationReport,
+} from './protocols/sep10Isolation.js';
+import type { StellarNetwork } from './protocols/sep10Isolation.js';
+import { auditSep24WebviewSecurity, renderSep24SecurityReport } from './protocols/sep24Security.js';
+import { auditSep24Refunds, renderSep24RefundReport } from './protocols/sep24RefundAuditor.js';
+import {
+  renderSep38DeliveryReport,
+  verifySep38DeliveryMethods,
+} from './protocols/sep38Delivery.js';
+import { verifyPorFeeds } from './bridges/chainlinkPorVerifier.js';
+import { verifySolanaBridges } from './bridges/solanaEscrowVerifier.js';
+import { auditErc4626Vaults } from './bridges/erc4626VaultAuditor.js';
+import {
+  WormholeVaaAuditor,
+  parseGuardianSet,
+  renderVaaReport,
+} from './bridges/wormholeVaaAuditor.js';
+import { benchmarkBridgeLatency, renderLatencyReport } from './bridges/latencyBenchmark.js';
+import { auditBridgeReplays } from './bridges/eventReplayDetector.js';
+import { verifyBankAttestations } from './bridges/bankAttestationVerifier.js';
+import { auditBurnRedemptions, renderBurnReport } from './bridges/proofOfBurnValidator.js';
+import { auditTlsCiphers, renderCipherReport } from './security/tlsCipherAuditor.js';
+import { auditHsts, renderHstsBadges } from './security/hstsVerifier.js';
+import { auditEmergencyPause } from './bridges/emergencyPauseValidator.js';
+import { auditBridgeQuorum } from './bridges/bridgeQuorumAuditor.js';
+import { checkCollateralGovernance } from './security/collateral-governance.js';
+import { auditCors, renderCorsReport } from './security/corsAuditor.js';
+import { auditAssetSecurity, renderMimeReport } from './security/mimeScanner.js';
+import { auditClickjacking, renderClickjackingReport } from './security/clickjackingAuditor.js';
+import { auditKeySeparation, renderKeySeparationReport } from './security/keySeparationAuditor.js';
+import { checkHistoryPublish } from './history/publish-validator.js';
 import { checkDnsIntegrity } from './security/dns-integrity.js';
-import { verifyDnssecChain } from './security/dnssec-chain-node.js';
-import { auditOriginExposure } from './security/origin-leak-detector.js';
-import { submitPullRequestReview, type PullRequestReviewSource } from './reporters/pr-reviewer.js';
-import { checkHsts } from './security/hsts-auditor.js';
-import { checkImmutabilityClaims } from './security/immutability-auditor.js';
-import { checkSigningKeyRevocation } from './security/key-revocation.js';
-import { checkKeyRotation } from './security/rotation-detector.js';
-import { checkProofOfReserve } from './security/proof-of-reserve.js';
-import { checkSigningKeyMultisig } from './security/multisig.js';
-import { checkMpcGovernance } from './security/mpc-governance.js';
-import { checkCertificateTransparencyFromDocument } from './security/ct-auditor.js';
-import { auditEmailDns } from './security/dmarc-auditor.js';
-import { auditCaa } from './security/caa-auditor.js';
-import { auditTlsForwardSecrecy } from './security/tls-pfs-auditor.js';
-import { checkValidatorDiversityFromDocument } from './validators/geo-diversity.js';
-import { validateAnchorDiscovery } from './validators/anchorDiscovery.js';
+import {
+  scanSubdomainTakeover,
+  renderTakeoverReport,
+  takeoverDiagnostics,
+} from './security/subdomainScanner.js';
+import { scanSecrets, renderSecretReport } from './security/secretDetector.js';
+import { scanSsrf, renderSsrfReport, ssrfDiagnostics } from './security/ssrfScanner.js';
+import { StructuralRefactoringEngine, renderRefactorSummary } from './cst/structuralRefactoring.js';
 import { checkOverlayPeers } from './overlay/crawler.js';
-import { checkOverlayHandshake } from './overlay/handshake.js';
-import { checkOverlayCipher } from './overlay/index.js';
-import { checkOverlayDos } from './overlay/dos-tester.js';
-import { checkOverlayTopology } from './overlay/topology-analyzer.js';
-import { checkValidatorDnsDiscovery } from './validators/dns-discovery.js';
-import { checkThresholdOptimizer } from './security/threshold-optimizer.js';
-import { allRules } from './rules/index.js';
-import { isUrl } from './predicates.js';
+import { ArchiveGpgVerifier } from './overlay/archiveGpgVerifier.js';
+import { QuorumSetIntersectionAuditor } from './overlay/quorumIntersectionAuditor.js';
+import { ScpBallotTracer } from './overlay/scpBallotTracer.js';
+import { ArchiveProgressionVerifier } from './overlay/archiveProgressionVerifier.js';
+import { GeographicDiversityScorer } from './overlay/diversityScorer.js';
+import { parseValidatorEndpoints } from './overlay/handshakeTester.js';
+import {
+  FloodPropagationVerifier,
+  parseBurstProfile,
+  renderFloodPolicyReport,
+  type OverlayExchange,
+  type SubmissionEvent,
+} from './overlay/floodVerifier.js';
+import {
+  ValidatorKeyRotationVerifier,
+  renderKeyRotationReport,
+  type KeyRotationAttestation,
+  type QuorumPeerConfig,
+} from './overlay/keyRotationVerifier.js';
+import {
+  HEARTBEAT_ERRATIC,
+  HEARTBEAT_SUDDEN_CLOSURE,
+  HEARTBEAT_UNRESPONSIVE,
+  OverlayHeartbeatWatchdog,
+  renderHeartbeatReport,
+} from './overlay/heartbeatWatchdog.js';
+import {
+  Tier1QuorumAlignmentVerifier,
+  renderTier1AlignmentReport,
+} from './overlay/tier1AlignmentVerifier.js';
+import { DEFAULT_TIER1_CATALOG, parseTier1Catalog } from './overlay/tier1Catalog.js';
+import { OpenTelemetryTraceValidator, renderTraceAuditReport } from './telemetry/traceValidator.js';
+import { validateOfflinePwa, renderOfflineReport } from './wasm/swValidator.js';
+import { verifyEdgeCompatibility, renderEdgeReport } from './wasm/edgeRuntimeVerifier.js';
+import { CrossOriginIsolationAuditor, renderIsolationReport } from './wasm/isolationAuditor.js';
+import {
+  auditErrorTaxonomyCommand,
+  auditTlsCommand,
+  calculateUptimeCommand,
+  probeSlaCommand,
+  verifyMetricsCommand,
+  verifyRateHeadersCommand,
+} from './telemetry/commands.js';
+import { LosslessCstFormatter } from './cst/cstFormatter.js';
+import {
+  BrowserBoundaryVerifier,
+  renderBrowserBoundaryReport,
+} from './wasm/browserBoundaryVerifier.js';
+import {
+  auditFederationSecurity,
+  renderFederationSecurityReport,
+} from './protocols/federationSecurityTester.js';
+import {
+  renderReverseFederationReport,
+  verifyFederationSync,
+} from './protocols/reverseFederationVerifier.js';
+import {
+  IncidentWebhookDispatcher,
+  renderIncidentReport,
+  type IncidentChannel,
+  type IncidentSeverity,
+} from './gitops/incidentDispatcher.js';
+import { auditDockerfile, renderContainerReport } from './gitops/containerAuditor.js';
+import { IacDeploymentValidator } from './gitops/iacValidator.js';
+import { DEFAULT_HORIZON_URL, SponsorshipPoolWatchdog } from './gitops/sponsorshipWatchdog.js';
+import {
+  renderProvenanceReport,
+  verifySlsaProvenance,
+  type SlsaLevel,
+} from './gitops/slsaVerifier.js';
+import { allRules, IAC_DEPLOYMENT_RULE } from './rules/index.js';
 import { PRESETS, resolvePreset, type PresetName } from './presets.js';
 import { generateBadgeSvg, generateShieldsEndpoint } from './generators/badge.js';
 import {
@@ -150,69 +284,95 @@ import {
   formatAnchorPlatformYaml,
 } from './generators/anchor-platform.js';
 import { generateOpenApiSpec } from './generators/openapi.js';
-import { formatJsonLd, generateJsonLd, validateJsonLd } from './generators/jsonld.js';
+import { generateGraphqlSchema } from './generators/graphql.js';
+import { generateProtobuf } from './generators/protobuf.js';
+import { generateSdkStubs } from './generators/sdkStubs.js';
+import { generateAsyncApi } from './generators/asyncapi.js';
 import { generateDiagram, type GraphFormat } from './generators/diagram.js';
-import {
-  generateQuorumGraph,
-  isQuorumGraphFormat,
-  type QuorumGraphFormat,
-} from './ui/quorum-graph.js';
 import { deliverWebhooks, isSupportedWebhookUrl } from './reporters/webhook.js';
 import { runHealthCheck, formatHealthCheckTable } from './health-check.js';
 import { runDashboard, supportsDashboard } from './ui/dashboard.js';
-import { runRuleExplorerCli } from './ui/rule-explorer.js';
+import { runClockSkewCli } from './resilience/clockSkewAuditor.js';
+import { runIdempotencyCli } from './resilience/idempotencyKeyVerifier.js';
+import { runGenerateSbomCli } from './supply-chain/sbomGenerator.js';
+import { runSriCli } from './supply-chain/sriVerifier.js';
 import { loadPolicy, validatePolicy, evaluatePolicy } from './policy/engine.js';
 import { createFixtureFetch } from './mock-fixtures.js';
 import { runLspServer } from './lsp/server.js';
-import { startSmartWatch } from './watcher/smart-watch.js';
 import { getTomlJsonSchema } from './schema.js';
+import { runCloudKmsSignerCheck, type KmsThresholdLevel } from './gitops/kmsSignerCoordinator.js';
+import { formatKmsSignerReport } from './gitops/kmsReport.js';
+import { KmsError } from './gitops/kmsTypes.js';
+import {
+  DriftDetectionError,
+  GitOpsDriftDetector,
+  liveUrlForDomain,
+  renderDriftErrorJson,
+  renderDriftJson,
+  renderDriftLineDiff,
+  renderDriftText,
+} from './gitops/driftDetector.js';
 import { generateCompletion, isCompletionShell } from './completion.js';
+import { WasiSandboxRunner } from './wasm/wasiRunner.js';
+import { WasiSandboxError } from './wasm/errors.js';
+import { WasmHeapProfiler } from './wasm/heapProfiler.js';
+import { auditWasmBinary, renderSimdReport } from './wasm/simdAuditor.js';
+import { renderStreamingReport, WasmStreamingVerifier } from './wasm/streamingVerifier.js';
 import {
-  BACKUP_SUFFIX,
-  installHook,
-  isHookName,
-  uninstallHook,
-  type HookName,
-} from './cli/git-hooks.js';
-import { MonitorDaemon } from './monitor/daemon.js';
-import { SlaCalculator } from './monitor/sla-calculator.js';
+  DirectorySyncVerifier,
+  parseDirectoryFeed,
+  renderDirectorySyncReport,
+} from './protocols/directorySyncVerifier.js';
+import { isWasmMemory, wasmRuntime } from './wasm/wasmApi.js';
 import {
-  collectMetrics,
-  DEFAULT_METRICS_PORT,
-  PrometheusMetricsServer,
-} from './telemetry/prometheus-server.js';
+  runSupplyChainCommand,
+  SUPPLY_CHAIN_COMMANDS,
+  SUPPLY_CHAIN_USAGE,
+} from './supply-chain/cli.js';
+import type { Diagnostic, LintOptions, LintResult, RuleOverrides } from './types.js';
+import type { SemanticRule } from './engine/semanticRuleEngine.js';
 import {
-  durationMetric,
-  instrumentedFetch,
-  OtelExporter,
-  otlpEndpointFor,
-  ruleSpanRecorder,
-  severityMetrics,
-} from './telemetry/otel-exporter.js';
-import type { OtelMetric } from './telemetry/otel-exporter.js';
-import { createMockServer, DEFAULT_MOCK_PORT, formatRoutingTable } from './mock/server.js';
+  AuditHistoryWarehouse,
+  renderTrendText,
+  type TrendWindow,
+} from './analytics/auditWarehouse.js';
+import { ColumnarAnalyticsExporter, type SqlDialect } from './analytics/columnarExporter.js';
 import {
-  runMigration,
-  dryRun as dryRunMigration,
-  generateDiff,
-  upgradeFederationDeclaration,
-  type MigrationTarget,
-} from './codemod/index.js';
-import { applyFixes } from './fix.js';
-import type { Diagnostic, LintResult, RuleOverrides, Severity } from './types.js';
-import { formatToml } from './format-file.js';
-import type { FormatResult } from './format-file.js';
-import { isIndentStyle, normalizeIndentation } from './cst/indentation.js';
-import type { IndentStyle } from './cst/indentation.js';
-import { parseCst } from './cst/parser.js';
-import { semanticHash } from './cst/semantic-hash.js';
+  CsvComplianceExporter,
+  parseColumnList,
+  type CsvTable,
+} from './analytics/csvComplianceExporter.js';
+import {
+  AccountMergeSimulator,
+  parseAccountSnapshot,
+  renderMergeReport,
+} from './classic/accountMergeSimulator.js';
+import {
+  BumpSequenceAnalyzer,
+  parseEnvelopeFile,
+  parseSequence,
+  resolveNetworkPassphrase,
+  type EnvelopeInput,
+} from './classic/bumpSequenceAnalyzer.js';
+import {
+  BUILTIN_TEMPLATES,
+  ReportTemplateEngine,
+  TemplateError,
+  isBuiltinTemplate,
+  renderReportTemplate,
+} from './reporters/templateEngine.js';
+import {
+  EcosystemLeaderboardAggregator,
+  type AnchorBatchInput,
+  type PillarWeights,
+} from './analytics/leaderboardAggregator.js';
+import { SignedAttestationEngine } from './analytics/signedAttestation.js';
 
 const VERSION = '0.1.0';
 const DEFAULT_PATH = 'stellar.toml';
 
 type Format =
   | 'text'
-  | 'summary'
   | 'json'
   | 'ndjson'
   | 'sarif'
@@ -221,70 +381,93 @@ type Format =
   | 'html'
   | 'checkstyle'
   | 'markdown'
-  | 'sonar'
-  | 'pr-comment';
+  | 'unix'
+  | 'table-json'
+  | 'syslog'
+  | 'journald'
+  | 'columnar'
+  | 'csv'
+  | 'template';
+
+/** A report template chosen with `--template`, already checked for syntax errors. */
+interface ReportTemplate {
+  source: string;
+  escape?: (value: string) => string;
+}
 
 interface Cli {
-  exportAnchorTests?: string;
   noSuggestions?: boolean;
+  /** `--columns`: which columns the CSV table has, in order. */
+  columns?: string[];
+  csvTable?: CsvTable;
+  csvBom?: boolean;
+  template?: ReportTemplate;
   paths: string[];
   domain?: string;
   format: Format;
-  formatFile: boolean;
-  formatStyle?: IndentStyle;
-  semanticHash: boolean;
+  listRules?: boolean;
+  category?: string;
+  fixableOnly?: boolean;
+  explain?: string;
+  fix?: boolean;
+  fixInteractive?: boolean;
   healthCheck?: boolean;
   strict: boolean;
   watch?: boolean;
   color?: boolean;
   quiet: boolean;
-  count: boolean;
-  silentSuccess?: boolean;
   showHelp: boolean;
   rules: RuleOverrides;
+  rulesDir: string[];
+  plugins: string[];
   preset?: PresetName;
   maxWarnings?: number;
-  failOn?: Severity;
   checkNetwork: boolean;
-  auditFees: boolean;
-  verifyPostmessage: boolean;
-  postmessageUrl?: string;
-  checkIpv6?: boolean;
-  auditRouting?: boolean;
-  expectedAsns?: string[];
-  verifyDirectorySync?: boolean;
-  directoryFeeds?: string[];
-  tenantHosts?: string[];
-  auditQuorum: boolean;
-  auditDos?: boolean;
-  auditMultisig?: boolean;
-  crawlTopology?: boolean;
-  auditDiversity?: boolean;
+  auditK8sManifests?: string;
+  auditIac?: string;
   followLinks: boolean;
   verifySep10: boolean;
-  auditSecurity?: boolean;
-  auditReserves?: boolean;
-  verifySep6?: boolean;
-  verifySep31?: boolean;
-  verifySep8?: boolean;
-  verifySep38?: boolean;
-  verifySep24?: boolean;
-  verifySep12?: boolean;
-  verifySep12Deletion?: boolean;
-  verifySep30?: boolean;
-  verifySep24QuoteLock?: boolean;
-  simulateSep24?: boolean;
-  verifyClawback?: boolean;
-  verifySep8Webhook?: boolean;
-  verifyIpfs?: boolean;
+  auditQuotes: boolean;
+  auditUnicodeSecurity: boolean;
+  auditConsumerProtection: boolean;
+  auditKycFsm: boolean;
+  auditFederationSecurity: boolean;
+  auditSep30Recovery: boolean;
+  auditCors: boolean;
+  auditAssetSecurity: boolean;
+  auditClickjacking: boolean;
+  verifyPromotions: boolean;
+  auditSep38Volatility: boolean;
+  auditSep38Spreads: boolean;
+  auditSep6Polling: boolean;
+  auditSep10Jwt: boolean;
+  testSep12Upload: boolean;
+  sep10Tokens: string[];
+  transactionId?: string;
+  verifyFederationSrv: boolean;
+  auditEsgDisclosures: boolean;
+  verifyPorFeed: boolean;
+  verifySolanaBridge: boolean;
+  auditErc4626Vaults: boolean;
+  auditBridgeReplays?: string;
+  verifyAttestations: boolean;
+  auditBurnRedemptions?: string;
+  auditHsts: boolean;
+  auditEmergencyPause: boolean;
+  auditBridgeQuorum: boolean;
+  auditOpenTelemetry: boolean;
+  auditOfflinePwa?: string;
+  auditEdgeCompatibility?: string;
   crawlPeers: boolean;
+  monitorHeartbeat: boolean;
+  heartbeatTimeoutSeconds?: number;
+  verifyTier1Alignment: boolean;
+  tier1Catalog?: string;
   verifyDnssec: boolean;
-  verifyDnssecChain?: boolean;
-  reportPrReview?: boolean;
-  verifyOverlay: boolean;
-  verifyBuckets: boolean;
-  verifyHistoryGaps: boolean;
-  crawlHistory: boolean;
+  auditDnsTakeover: boolean;
+  auditSecrets: boolean;
+  auditSsrf: boolean;
+  auditVaultSecrets: boolean;
   badgeSvg?: string;
   badgeJson?: string;
   exportApConfig?: boolean;
@@ -292,43 +475,27 @@ interface Cli {
   webhookSlack?: string;
   webhookDiscord?: string;
   interactive?: boolean;
-  exploreRules?: boolean;
   checkContracts: boolean;
-  checkParity: boolean;
+  auditEvents: boolean;
+  auditReentrancy: boolean;
   sorobanRpc?: string;
-  evmRpc?: string;
-  simulateSoroban?: boolean;
-  sorobanRentAudit?: boolean;
-  sorobanInstanceStorageAudit?: boolean;
   graph?: GraphFormat;
-  contractGraph?: 'json' | 'mermaid';
   graphIncludeContracts?: boolean;
   graphIncludeValidators?: boolean;
   graphColorByProtocol?: boolean;
-  graphQuorum?: QuorumGraphFormat;
-  graphQuorumFormat?: QuorumGraphFormat;
   policy?: string;
   mockFixtures?: string;
+  recordHar?: string;
+  replayHar?: string;
   lsp?: boolean;
-  installHook?: HookName;
-  uninstallHook?: HookName;
-  monitor?: boolean;
-  interval?: number;
-  webhookUrl?: string;
-  serveMetrics?: number;
-  otelEndpoint?: string;
-  otelServiceName?: string;
-  slaStore?: string;
-  generateJsonLd?: string;
-  migrate?: string;
-  migrateFederation?: boolean;
-  write?: boolean;
+  sortKeys?: boolean;
   dryRun?: boolean;
-  fix?: boolean;
-  serveMock?: number;
-  diff?: { base?: string; target: string };
-  diffStyle?: 'unified' | 'side-by-side';
-  readiness?: boolean;
+  detectOrphans?: boolean;
+  pruneOrphaned?: boolean;
+  allowKeys?: string[];
+  runSandboxedPlugin?: string;
+  sandboxFuel?: number;
+  verifyWasmStreaming?: string;
 }
 
 const USAGE = `stellar-toml-lint ${VERSION}
@@ -337,185 +504,382 @@ Validate a Stellar Info File (stellar.toml) against SEP-1 — offline.
 
 USAGE
   stellar-toml-lint [file...]            Lint local files (default: ./stellar.toml)
+  stellar-toml-lint audit-ciphers --domain <domain> [--port <n>]
+  stellar-toml-lint test-kms-signer --key-id <arn> --envelope <xdr>
+                                         Sign a transaction envelope with a cloud
+                                         KMS key and verify the signature and
+                                         Horizon signer weight threshold
+  stellar-toml-lint audit-clawbacks --asset <code:issuer> [--horizon <url>] [--format json|markdown]
+                                         Generate a clawback audit trail from Horizon
+  stellar-toml-lint dispatch-alert --webhook <url> --type slack|discord|pagerduty
+                                   [--severity critical|error|warning|info] [--title <text>]
+                                   Dispatch an incident, or --resolve to close it
   stellar-toml-lint "configs/**/*.toml"  Lint a glob — quote it so the shell
                                          passes the pattern through instead of
                                          expanding it (or failing to)
   stellar-toml-lint --domain <domain>    Fetch and lint https://<domain>/.well-known/stellar.toml
-  stellar-toml-lint --diff <base> <target>
-                                         Compare two versions for breaking changes
-  stellar-toml-lint --diff <file2>       Compare ./stellar.toml (or the first
-                                         positional path) against file2
+  stellar-toml-lint audit-clock-skew --domain <domain>
+                                         Audit server clock drift and SEP-10 windows
+  stellar-toml-lint audit-idempotency --url <url> [--sandbox]
+                                         Verify POST Idempotency-Key behavior
+  stellar-toml-lint generate-sbom --format cyclonedx|spdx [--out <file.json>]
+                                         Emit a CycloneDX 1.5 or SPDX 2.3 SBOM
+  stellar-toml-lint audit-sri --url <interactive_url>
+                                         Verify Subresource Integrity on SEP-24 assets
   cat stellar.toml | stellar-toml-lint - Lint stdin
-  stellar-toml-lint --format-file <file> Rewrite the file in canonical SEP-1 layout
-  stellar-toml-lint --format-style 2 <file>
-                                         Rewrite the indentation as 2 spaces (or
-                                         4, or tabs)
-  stellar-toml-lint --semantic-hash <file>
-                                         Print a SHA-256 of the file's data that
-                                         ignores whitespace, comments, and key order
+  stellar-toml-lint --sort-keys [file...]
+                                         Reorder table keys into canonical order
+                                         in place; --dry-run prints the diff
+                                         instead of writing
+  stellar-toml-lint migrate [file...]    Rewrite deprecated SEP-1 fields into
+                                         their current form in place; --dry-run
+                                         prints the diff instead of writing, and
+                                         exits 1 when a file still needs work
+  stellar-toml-lint --detect-orphans [file...]
+                                         Report keys and table headers that
+                                         configure nothing, and exit 1 if any
+  stellar-toml-lint profile-wasm-heap --wasm <plugin.wasm> --iterations <n>
+                                         Run a plugin repeatedly and report heap growth
+  stellar-toml-lint sync-directory --feed <url|file> [--format text|json]
+                                         Diff a multi-tenant anchor directory feed
+                                         against each anchor's live stellar.toml
+  stellar-toml-lint benchmark-bridge-latency --receipts <file.json> [--corridor <source-dest>]
+                                         Benchmark cross-chain bridge settlement latency (p99 SLA)
+  stellar-toml-lint verify-attestations --domain <domain>
+                                         Verify reserve attestation PDFs, checksums and freshness
+  stellar-toml-lint verify-archive-gpg --url <archive-url> --pubkey <key-file>
+                                         Verify the latest ledger checkpoint's detached GPG signature
+  stellar-toml-lint refactor <file> [--deduplicate-assets] [--split]
+                                    [--max-bytes <n>] [--out-dir <dir>] [--write]
+                                          Deduplicate assets / split a large stellar.toml
+                                          and print a diff for review
+  stellar-toml-lint audit-wasm-simd --file <path.wasm> [--json]
+                                         Audit a WASM binary for SIMD opcodes and
+                                         unbounded memory growth
+  stellar-toml-lint audit-bun-compat [--root <dir>] [--json] [--strict]
+                                         Audit package exports and Node built-in usage
+                                         against Bun's runtime compatibility matrix
+  stellar-toml-lint forensics --file <stellar.toml> [--dir <snapshots-dir>]
+                              [--since <date>] [--format table|markdown|json]
+                                         Reconstruct Git or archival timeline forensics
+                                         for a stellar.toml file
+  stellar-toml-lint aggregate-private --input <batch.json> --epsilon <number>
+                                      [--delta <number>] [--seed <number>]
+                                      [--format json|text]
+                                         Compute differentially private ecosystem
+                                         telemetry aggregates with budget accounting
+  stellar-toml-lint verify-por-feed --domain <domain>
+                                         Check Chainlink Proof of Reserve feeds
+  stellar-toml-lint verify-solana-bridge --domain <domain>
+                                         Check Solana escrow covers Stellar supply
+  stellar-toml-lint audit-wormhole-vaa --vaa <hex|base64> [--guardian-set <file.json>]
+                                         [--format text|json]
+                                         Verify a Wormhole VAA's guardian quorum
+  stellar-toml-lint audit-wasm-memory --file <path.wasm> [--format text|json]
+                                         Audit a Soroban contract WASM for memory
+                                         growth, recursion, unbounded loops and
+                                         large stack frames
+  stellar-toml-lint auth-tree --xdr <txEnvelopeXdr> [--network <passphrase>]
+                              [--rpc-url <url>] [--format text|json]
+                                         Parse a Soroban transaction envelope and
+                                         render its authorization call tree
+  stellar-toml-lint simulate-merge --source <G...> --dest <G...> [--horizon <url>]
+                              [--source-snapshot <file>] [--dest-snapshot <file>]
+                              [--ledger <n>] [--format text|json]
+                                         Audit an AccountMergeOp before signing: the
+                                         blockers (sub-entries, sponsorships, flags,
+                                         destination) with their Horizon result codes
+                                         and an ordered cleanup plan. Exit 1 when the
+                                         account cannot be merged yet
+  stellar-toml-lint audit-bump-seq --current-seq <n> --bump-to <m> [--envelopes <glob|dir>]
+                              [--account <G...>] [--network public|testnet|futurenet|<passphrase>]
+                              [--format text|json]
+                                         Show what a BumpSequenceOp does: no-op or
+                                         backward bumps, int64 exhaustion, and which
+                                         pre-signed envelopes it invalidates, keeps, or
+                                         hits exactly on the boundary
+  stellar-toml-lint audit-signature-replay --file <path.wasm> [--format text|json]
+                                         Detect signature verification that lacks
+                                         nonce, domain separation or expiration
+  stellar-toml-lint verify-metrics --url <metrics_url> [--format text|json]
+                                         Scrape a Prometheus/OpenMetrics endpoint and
+                                         validate names, TYPE/HELP and anchor gauges
+                                         (--domain discovers it from stellar.toml)
+  stellar-toml-lint probe-sla --domain <domain> [--samples <n>] [--threshold-ms <ms>]
+                                         Probe SEP /info endpoints read-only and report
+                                         p50/p95/p99 TTFB against the SLA (500 ms)
+  stellar-toml-lint --audit-error-taxonomy --domain <domain>
+                                         Send invalid read-only requests to SEP
+                                         endpoints; check RFC 7807 / SEP error JSON
+                                         and flag leaked stack traces or secrets
+  stellar-toml-lint calculate-uptime --log-file <path> [--format text|markdown|json]
+                                         Availability over 24h/7d/30d, incidents and
+                                         downtime streaks from JSON/CSV health logs
+  stellar-toml-lint format --file <file> [--write]
+                                         Format stellar.toml losslessly preserving comments
+  stellar-toml-lint verify-rate-headers --url <url> [--burst <n>] [--format text|json]
+                                         Verify API rate-limit headers (RFC 6585)
+  stellar-toml-lint detect-drift --domain <domain> [--git-path <path>] [--ref <ref>]
+                                         [--format text|json|diff] [--timeout <ms>]
+                                         [--url <live-url>] [--max-history <n>]
+                                         Compare the stellar.toml in Git with the live
+                                         one; report unreleased commits and out-of-band
+                                         production edits (exit 0 in sync, 1 drift,
+                                         2 on fetch/git errors)
+  stellar-toml-lint soroban-ttl --domain <domain> [--min-buffer-ledgers <n>]
+                                         Audit the remaining TTL of every storage
+                                         entry behind the contracts in the file;
+                                         exit 1 when any entry is expiring,
+                                         critical, or archived
+  stellar-toml-lint audit-tls --domain <domain> [--format text|json]
+  stellar-toml-lint audit-flood-policy --host <host> [--admin-port <port>] [--format text|json]
+                                         Audit SSL/TLS renewal and OCSP stapling health
+  stellar-toml-lint audit-key-separation --domain <domain> [--horizon <url>]
+                                         [--format text|json]
+                                         Map every public key in the file to its roles
+                                         and report reused signing, issuer, account and
+                                         validator keys
+  stellar-toml-lint audit-sep10-isolation --domain <domain>
+                                         [--network public|testnet] [--format text|json]
+                                         Verify the SEP-10 challenge commits to the target
+                                         network passphrase
+  stellar-toml-lint audit-sep24-security --domain <domain> --sep10-token <jwt>
+                                         Audit the SEP-24 interactive webview CSP, frame
+                                         ancestors, HSTS, referrer policy and SRI
+  stellar-toml-lint verify-refund --domain <domain> --tx-id <id> --sep10-token <jwt>
+                                         [--horizon <url>] [--format text|json]
+                                         Validate SEP-24 refund schemas and match each
+                                         refund payment against Horizon
+  stellar-toml-lint verify-delivery-methods --domain <domain> [--format text|json]
+                                         Validate SEP-38 buy/sell delivery methods and
+                                         check quotes itemise delivery fees
+  stellar-toml-lint audit-validator-rotation --domain <domain>
+                                         [--previous-signature <sig>]
+                                         [--replacement-signature <sig>]
+                                         [--peers <quorum.json>] [--format text|json]
+                                         Verify a coordinated validator key rotation:
+                                         markers, cross-signatures and peer quorum adoption
+  stellar-toml-lint diff <a> <b> [--json]
+                                         Compare two stellar.toml files, URLs or
+                                         - (stdin) by value rather than by line;
+                                         exit 1 on a breaking change
+
+AUDIT COMMANDS
+  audit-feebump --xdr <envelope_xdr> [--max-fee-xlm <n>]
+                          Verify a CAP-15 fee-bump envelope, signatures and fee cap
+  audit-orderbook --domain <domain> [--quote XLM]
+                          Analyze SDEX depth, spread and liquidity for declared assets
+  audit-horizon-async --horizon-url <url> [--result-xdr <b64>]
+                          Check /transactions_async support and decode result XDR
+  audit-core-cfg --core-cfg <stellar-core.cfg> --toml <stellar.toml>
+                          Cross-check stellar-core.cfg against stellar.toml
 
 OPTIONS
-  -d, --domain <domain>   Domain serving the file. Enables CORS, content-type,
-                          image-asset and ORG_URL same-domain checks. Fetches
-                          unless files are given.
-  -f, --format <fmt>      text (default), summary (one line per file, for hooks
-                          and monitoring), json, ndjson, sarif, github, junit,
-                          html, checkstyle, markdown (for GitHub step
-                          summaries), sonar (SonarQube Generic Issue Data),
-                          or pr-comment (for the aggregate pull-request comment)
-      --format-file       Rewrite files in place: SEP-1 field order, consistent
-                          quoting, comments preserved. Distinct from --format
-                          (a reporter).
-      --format-style <s>  Rewrite a file's indentation as 2 spaces, 4 spaces, or
-                          tabs, leaving everything else byte-for-byte intact.
-                          Combined with --dry-run it prints the diff instead.
+  -d, --domain <domain>   Domain serving the file. Enables CORS, content-type and
+                          ORG_URL same-domain checks. Fetches unless files are given.
+  -f, --format <fmt>      text (default), json, ndjson, sarif, github, junit, html,
+                          checkstyle, markdown (for GitHub step summaries),
+                          csv (RFC 4180, safe to open in Excel), syslog (RFC 5424),
+                          or journald (JSON lines for systemd)
+      --columns <list>    With --format csv: columns to write, in order, e.g.
+                          file,line,severity,rule,message
+      --csv-table <name>  With --format csv: diagnostics (default), assets, or validators
+      --csv-bom           With --format csv: start with a UTF-8 byte order mark (Excel)
+      --template <t>      Render each report with a Mustache template: a file path, or
+                          asciidoc, confluence, or slack for a built-in one
+                          checkstyle, markdown, unix (Vim/Emacs errorformat),
+                          table-json, syslog (RFC 5424), journald (JSON lines for systemd),
+                          or columnar (Arrow JSON)
       --strict            Treat warnings as errors
       --max-warnings <n>  Fail if warnings exceed n
-      --fail-on <sev>     Exit 1 when any diagnostic meets or exceeds <sev>:
-                          error, warning, or info. Takes precedence over
-                          --strict
       --off <rule>        Disable a rule (repeatable)
       --error <rule>      Raise a rule to error (repeatable)
       --warn <rule>       Lower a rule to warning (repeatable)
       --preset <name>     Start from a role's rule bundle: validator, anchor-sep24,
                           or issuer (see PRESETS)
+      --rules-dir <dir>   Load rule plugins from a directory of .js/.mjs/.cjs
+                          modules (repeatable). Each module exports one rule as
+                          its default export, or a list of rules as "rules".
+      --plugin <spec>     Load a rule plugin from a module specifier — a path or
+                          an installed package name (repeatable)
   -i, --interactive       Full-screen dashboard to walk the findings. Needs a TTY;
                           without one the text reporter is used instead
-      --explore-rules     Fuzzy-search every rule, read its description and spec
-                          link, and preview --off/--warn/--error overrides. In
-                          a non-terminal it prints the rule catalogue and exits
       --lsp               Run as a Language Server on stdio (diagnostics,
                           quick-fix code actions, and SEP-1 hover docs)
+      --sort-keys         Rewrite files into canonical key order: SEP-1 fields in
+                          spec order inside each table, [[CURRENCIES]] sorted by
+                          code, [[VALIDATORS]] by public_key, and keys this tool
+                          does not know pushed to the end of their table. Leading
+                          comments travel with the key they describe.
+      --dry-run           With --sort-keys, --prune-orphaned, or the migrate
+                          subcommand, print a unified diff and change nothing.
+                          Exits 1 when a file is not already in the shape asked
+                          for, so CI can check ordering, orphaned keys, and
+                          deprecated fields without writing to the tree.
+      --detect-orphans    Report every key and table header that matches no
+                          field any SEP defines, with a "did you mean" spelling
+                          when the name is a near-miss. Exits 1 when a file has
+                          any. A near-miss in the wrong table is reported as a
+                          move for migrate, not a deletion.
+      --prune-orphaned    Apply those findings: rename the near-miss spellings,
+                          delete what nothing defines (with the comments
+                          attached to it), and leave anything that needs a
+                          schema move in place with a warning.
+      --allow-key <name>  Accept a name as intentional (repeatable): a bare key
+                          (X_ACME_ID), a dotted path (DOCUMENTATION.ORG_NAME),
+                          a table name, or a PREFIX_* glob that blesses a whole
+                          vendor section. Also read from "knownKeys" in
+                          .stellartomlrc.json.
   -q, --quiet             Report errors only
-      --count             Print only problem count totals
-      --silent-success    Print nothing on stdout when a run has no diagnostics,
-                          so a clean build stays silent; errors and warnings
-                          still print as usual. --quiet-success is an alias
       --show-help-urls    Print the spec link for each finding
       --no-suggestions    Hide diagnostic suggestions in the output
-      --check-network     Verify SIGNING_KEY, ACCOUNTS, HORIZON_URL,
-                          AUTH_SERVER, and ANCHOR_QUOTE_SERVER against the network,
-                          and each declared contract against the other networks
       --health-check      Ping declared endpoint URLs to ensure they are live
       --check-network     Verify SIGNING_KEY, ACCOUNTS, HORIZON_URL, SEP-8
-                          regulated issuer flags, TLS certificate expiry,
-                          history archive freshness, ANCHOR_QUOTE_SERVER,
-                          SDEX corridor routing, and bridge reserves against
-                          the network
-      --audit-quorum      With --check-network: solve the declared quorum sets
-                          ([[VALIDATORS]].QUORUM_SET or CONFIG_URL-linked
-                          stellar-core.cfg) for split-brain risk and fragile
-                          thresholds
-      --audit-multisig    With --check-network: compute exact minimal signer
-                          coalitions for low, medium, and high thresholds
-      --audit-dos         With --check-network: run ten sequential overlay
-                          connection attempts and verify graceful backoff
-      --crawl-topology    With --check-network: crawl GET_PEERS and report
-                          validator paths longer than three overlay hops
-      --audit-diversity   With --check-network: resolve validator hosts and flag
-                          ASN or geographic concentration (>33% in one bucket).
-                          Enrichment uses the JSON table in ANCHOR_GEO_LOOKUP
-      --check-ipv6        With --check-network: resolve AAAA records for the
-                          anchor domain and every service endpoint, and verify
-                          each IPv6 address accepts a TCP connection (for
-                          DNS64/NAT64 IPv6-only mobile networks)
-      --audit-routing     With --check-network: compare announced routes with
-                          public RPKI data from RIPEstat; repeat --expected-asn
-                          to flag unexpected origin ASNs
-      --expected-asn <asn> Expected BGP origin ASN for --audit-routing (repeatable)
-      --verify-directory-sync
-                          With --check-network: compare ecosystem directory
-                          listings with stellar.toml (ORG_NAME, ORG_URL,
-                          ACCOUNTS, and SEP-6/24/31/38 capability flags)
-      --directory-feed <url>
-                          Directory registry JSON endpoint to audit with
-                          --verify-directory-sync (repeatable; defaults to the
-                          Stellar Expert SEP-37 directory)
-      --tenant-host <host>
-                          Sibling tenant home domain served by the same cluster;
-                          enables the multi-tenant host-header isolation audit
-                          under --check-network (repeatable)
+                          regulated issuer flags, and ANCHOR_QUOTE_SERVER
+                          against the network
+      --audit-iac <path>   Audit Terraform and Ansible anchor deployment files
+      --audit-k8s-manifests <path>
+                          Audit Kubernetes Ingress, Certificate, Issuer, and
+                          ClusterIssuer YAML for cert-manager renewal issues
       --verify-sep10      Verify SEP-10 nonce uniqueness and replay resistance
-      --audit-security    Audit token binding, CAA, SNI fallback, and dangling
-              CNAME risks for service endpoints
-      --audit-reserves    With --check-network: compare external-chain collateral
-                          reserve balances against Stellar circulating supply
-      --verify-sep6       Run end-to-end programmatic SEP-6 integration tester
-      --verify-sep31      Audit SEP-31 cross-border payment lifecycle and schema
-      --verify-sep8       Simulate SEP-8 regulated asset compliance approval server interaction
-      --verify-sep38      Audit SEP-38 quote coverage, bid-ask spread, and quote expirations
-      --verify-sep24      Audit SEP-24 hosted deposit/withdrawal flow against the transfer server
-      --verify-sep12      Audit SEP-12 KYC customer verification against the KYC server
-      --verify-sep12-deletion
-                          Verify SEP-12 DELETE /customer endpoint (GDPR right-to-be-forgotten)
-      --verify-sep30      Coordinate multi-party recovery signing and verify threshold compliance
-      --verify-sep24-quote-lock
-                          Audit SEP-24 interactive deposit fee quote stability across session
-      --simulate-sep24    Drive a synthetic SEP-24 deposit through its lifecycle
-                          and validate every status transition against the
-                          SEP-24 state machine
-      --migrate-federation
-                          Preview the canonical SEP-2 rewrite of a legacy
-                          FEDERATION_SERVER declaration; add --write to apply
-      --write             With --migrate-federation: write the rewritten file
-                          back to disk instead of previewing the diff
-      --audit-fees        Compare fixed and percentage fees across stellar.toml,
-                          SEP-6 /info, SEP-24 /info, and SEP-38 /prices
-                          (implies --check-network)
-      --verify-postmessage
-                          Inspect SEP-24 interactive postMessage callbacks
-                          (implies --check-network; needs Playwright or Puppeteer)
-      --postmessage-url <url>
-                          Interactive SEP-24 URL to inspect instead of creating
-                          a test deposit session
-      --verify-clawback   Verify asset clawback authority (CAP-35) via Horizon and Soroban RPC
-      --verify-sep8-webhook
-                           Simulate SEP-8 regulated asset post-signing approval webhook
-      --verify-ipfs       Verify IPFS CID pointers, multihash integrity, and gateway reachability
+      --audit-quotes      Book an ANCHOR_QUOTE_SERVER SEP-38 quote and execute it on
+                          TRANSFER_SERVER to verify atomic price and fee execution
+      --audit-unicode-security
+                          Detect bidi overrides, invisible characters, homoglyph
+                          spoofing, and malformed language tags in string values
+      --audit-consumer-protection
+                          Verify complaints, dispute, jurisdiction and license
+                          disclosures and print a scorecard (add --check-network
+                          to probe the dispute URL)
+      --audit-sep30-recovery
+                          Verify RECOVERY_SERVER and recovery signing keys, and
+                          (with --check-network) probe /accounts/{address} for
+                          unauthenticated recovery
+      --verify-promotions Compare promotional fee claims against SEP-38 quote
+                          fees (with --check-network); also available as
+                          'verify-promotions --domain <domain>'
+  stellar-toml-lint verify-sep31-sep12 --domain <domain> [--format text|json]
+                                         Cross-check the fields advertised by SEP-31
+                                         /info against the SEP-12 customer schemas
+      --audit-sep38-volatility
+                          Sample GET /prices and POST /quote through simulated
+                          SDEX shocks; flag quote windows over the 60s volatility
+                          buffer, stale rates and missing circuit breakers; also
+                          available as 'sep38-volatility --domain <domain>'
+      --audit-sep38-spreads
+                          Price small, medium and large trades through both
+                          GET /prices and POST /quote, flag firm spreads beyond
+                          the configured tolerance or disclosed fees, and verify
+                          expired quotes are refused; also available as
+                          'sep38-spreads --domain <domain>'
+      --audit-sep6-polling
+                          Repeat GET /transaction at 2s/5s/10s cadences to check
+                          idempotency, cache headers and rate-limit signals (use
+                          with --transaction-id and --sep10-token)
+      --audit-sep10-jwt   Decode --sep10-token JWTs and verify claims, lifetime,
+                          signature algorithm and client_domain binding
+      --test-sep12-upload Send executable, oversized and MIME-spoofed documents
+                          to PUT /customer/verification and check rejection (use
+                          with --sep10-token)
+      --sep10-token <jwt> SEP-10 token for the SEP-6, SEP-10 and SEP-12 audits
+                          (repeatable)
+      --transaction-id <id>
+                          Existing SEP-6 transfer to poll with --audit-sep6-polling
+      --verify-federation-srv
+                          Check _stellar-federation._tcp.<domain> SRV records
+                          against FEDERATION_SERVER (use with --domain)
+      --audit-bridge-replays <evidence.json>
+                          Match EVM lock event logs to Stellar mints and flag
+                          duplicate, unrecorded or replayable events
+      --verify-attestations
+                          Verify DOCUMENTATION.ATTESTATIONS checksums and age
+                          (downloads PDFs with --check-network)
+      --audit-burn-redemptions <evidence.json>
+                          Verify wrapped-asset redemptions burn supply
+      --audit-esg-disclosures
+                          Verify DOCUMENTATION.ORG_ESG disclosures, check the
+                          attestation signature with --check-network, and print
+                          a sustainability rating
+      --verify-por-feed   Check Chainlink Proof of Reserve feeds declared in
+                          DOCUMENTATION.PROOF_OF_RESERVES for freshness and
+                          collateralization (queries with --check-network)
+      --verify-solana-bridge
+                          Check that Solana escrow balances cover the Stellar
+                          supply of CURRENCIES[].solana_bridge assets
+      --audit-erc4626-vaults
+                          Audit CURRENCIES[].collateral_vaults ERC-4626 share
+                          prices and NAV backing (queries with --check-network)
+      --audit-hsts        Check Strict-Transport-Security on the domain and every
+                          host stellar.toml declares, against the Chromium
+                          preload criteria (use with --domain)
+      --audit-emergency-pause
+                          Check [[BRIDGES]] export pause methods, restrict pause
+                          authority and publish a 24/7 security contact
+      --audit-bridge-quorum
+                          Check [[BRIDGES]] relayer thresholds against the 2/3 BFT
+                          supermajority and staking evidence; also available as
+                          'audit-bridge-quorum --domain <domain>'
+      --audit-opentelemetry
+                          Probe declared SEP-6, SEP-24, SEP-31 and SEP-38 /info
+                          endpoints with W3C trace context and inspect response evidence
+      --audit-offline-pwa <path>
+                          Audit a Service Worker script (or manifest.json) for offline
+                          precaching, cache versioning, and PWA manifest requirements
+      --audit-edge-compatibility <path>
+                          Check a bundle for Node-only APIs and measure its cold start
+                          and heap against Cloudflare Workers limits
+      --audit-kyc-fsm     Audit SEP-12 customer status state machines advertised by
+                          KYC_SERVER and DIRECT_PAYMENT_SERVER (use with --domain)
+      --audit-federation-security
+                          Probe FEDERATION_SERVER with non-destructive injection
+                          payloads and check for leaked internals (use with --domain)
+      --audit-cors        Send browser-shaped pre-flight and actual requests to every
+                          declared endpoint and report wildcard-with-credentials CORS
+                          policies and unvalidated Origin echoing
+      --audit-asset-security
+                          Check the Content-Type and X-Content-Type-Options of every
+                          linked logo, image and document, and scan SVG payloads for
+                          scripts and entity declarations
+      --audit-clickjacking
+                          Probe interactive endpoints for Content-Security-Policy
+                          frame-ancestors and X-Frame-Options framing defenses
       --crawl-peers       Discover overlay peers with GET_PEERS and check connectivity
-      --verify-buckets    With --check-network: download a sample of the archive
-                          buckets a validator publishes, verify each against the
-                          SHA-256 in its name, and decode its XDR entries; also
-                          range-read random buckets to check gzip headers, CRC32
-                          trailers, and leading BucketEntry records
-      --verify-history-gaps
-                          With --check-network: confirm every 64-ledger checkpoint
-                          across the last 10,000 archived ledgers is downloadable
-      --crawl-history     With --check-network: crawl the previous ten HAS
-                          checkpoints and verify the 64-ledger sequence and
-                          parent ledger hashes
-      --verify-overlay    With --check-network: complete the overlay TCP handshake
-                          with each [[VALIDATORS]] HOST and check its network,
-                          node ID, and protocol version, then derive HKDF
-                          ChaCha20-Poly1305 session keys and verify one sealed
-                          frame exchange
+      --monitor-heartbeat  Establish an overlay session with every advertised validator
+                          and report ping/pong latency, jitter and keepalive state
+      --timeout <seconds> Monitoring window for --monitor-heartbeat (default: 10)
+      --verify-tier1-alignment
+                          Cross-reference the [QUORUM_SET] (or QUALITY-rated
+                          [[VALIDATORS]]) against the Tier-1 validator catalog and
+                          flag slices that can agree without the consensus core
+      --tier1-catalog <file.json>
+                          Tier-1 catalog for --verify-tier1-alignment (default:
+                          bundled snapshot; see docs/schemas/tier1-catalog.schema.json)
       --verify-dnssec     Compare A/AAAA answers across DNSSEC-validating DoH resolvers
-      --verify-dnssec-chain
-              Check DNSKEY, DS, and RRSIG evidence through a validating DoH resolver
-      --report-pr-review  Post fix-backed inline suggestions to the GitHub Actions pull request
+       --audit-dns-takeover
+                           Query CNAME/NS records for every referenced domain and
+                           flag dangling pointers to claimable cloud resources
+       --audit-secrets     Halt with exit 1 on leaked Stellar seeds, cloud keys,
+                           bearer tokens or PEM blocks; output is always redacted
+       --audit-vault-secrets
+                           Halt with exit 1 on misconfigured Vault secret engine
+                           paths, exposed tokens, and TTL misconfigurations
+       --audit-ssrf        Flag advertised URLs resolving to private, loopback,
+                           link-local or multicast IPs, including DNS rebinding
       --follow-links      Fetch and lint the toml pointers in CURRENCIES
                           (implied by --domain)
-      --check-contracts   Verify that Soroban contracts are deployed on chain, that
-                          their WASM is not evicted, and that their TTL is live
-      --check-parity      With --check-network: compare declared contracts' WASM
-                          hashes and exported interfaces across Mainnet, Testnet,
-                          and Futurenet
-      --rpc-url <url>     Soroban RPC endpoint to use with --check-contracts
-                          (defaults from NETWORK_PASSPHRASE; alias --soroban-rpc)
-      --evm-rpc <url>     EVM JSON-RPC endpoint to use with --check-network for
-                          reading the reserves a bridge locks on its origin chain
-      --simulate-soroban  With --check-network: dry-run the SEP-41 read calls
-                          against the Soroban RPC without submitting a transaction
-      --soroban-rent-audit
-                          With --check-network: audit contract instance storage footprint,
-                          TTL expiration, and projected ledger rent costs
-      --soroban-instance-storage-audit
-                          With --check-network: audit Soroban contract instance storage key-value integrity
+      --check-contracts   Verify Soroban contract and WASM TTL liveliness
+      --audit-reentrancy  Statically audit each contract's WASM for missing
+                          reentrancy guards, non-atomic cross-contract writes,
+                          and recursive call graphs
+      --audit-events      Verify the event schema and indexing topics of every
+                          contract the file advertises, via its WASM spec and
+                          simulated emissions
+      --soroban-rpc <url> Soroban RPC endpoint to use with --check-contracts
+                          and --audit-events
       --mock-fixtures <dir>
                           Serve network checks from recorded JSON responses under
                           <dir> instead of the network. A URL with no fixture
                           fails instead of making a request (hermetic CI)
-
       --webhook-slack <url>
                           POST a Slack Block Kit card with the run summary
       --webhook-discord <url>
@@ -523,85 +887,92 @@ OPTIONS
       --badge-svg <file>  Generate an SVG compliance badge
       --badge-json <file> Generate a Shields.io JSON endpoint
       --export-ap-config  Export Anchor Platform YAML config to stdout
-       --generate-openapi <file>
-                           Generate an OpenAPI 3.1 spec (json or yaml extension)
-       --generate-jsonld [out.json]
-                           Generate Schema.org JSON-LD (Organization,
-                           FinancialProduct/Currency) for search indexing;
-                           prints to stdout when no output file is given
+      --generate-openapi <file>
+                          Generate an OpenAPI 3.1 spec (json or yaml extension)
       --graph <fmt>       Generate architecture diagram: mermaid or dot
       --graph-contracts   Include Soroban contracts in diagram
-      --contract-graph <fmt>
-                          Print the graph of which declared contract calls which:
-                          json or mermaid. Needs the Soroban RPC (--rpc-url or
-                          NETWORK_PASSPHRASE)
       --graph-validators  Include validators in diagram
       --graph-color       Color nodes by protocol type
-      --graph-quorum [fmt]
-                          Render the declared quorum slices as an ascii (default),
-                          mermaid, or svg graph; --format also accepts those values
-
       --policy <file>     Evaluate enterprise policy file (JSON or YAML)
-       --json-schema       Print a JSON Schema (Draft 2020-12) for stellar.toml
-                           to stdout, for editor autocompletion via schema
-                           associations
-        --color / --no-color
-        --list-rules        Print every rule and exit
-        --completion <sh>   Print a shell completion script for bash, zsh, or fish
-                            (e.g. eval "$(stellar-toml-lint --completion zsh)")
-    -v, --version
-    -h, --help
-        --migrate <target>  Run a code migration: sep41 or v2
-        --fix               Apply safe autofixes to files
-        --dry-run           Preview autofix or migration diff without modifying files
-        --diff <base> <target>
-                            Compare two versions for breaking changes; with a
-                            single value, compares ./stellar.toml (or the first
-                            positional path) against that file
-        --diff-style <style>
-                            How to render --diff: unified (default, the
-                            semantic change list) or side-by-side (aligned
-                            columns with word-level highlighting)
-       --monitor           Start a polling daemon that watches a URL or local
-                           file for changes
-       --interval <ms>     Polling interval in milliseconds (default 300)
-       --on-change-webhook <url>
-                           POST a JSON diff payload to a webhook when the
-                           monitored URL changes
-       --serve-metrics [port]
-                           Serve Prometheus metrics on /metrics
-                           (text/plain; version=0.0.4), covering the
-                           compliance score, rule violations, TLS certificate
-                           expiry countdowns, and validator status (default
-                           port 9464). Works with --monitor or on its own
-       --sla-store <file>  Record probe latency, status codes, and errors into
-                           a JSON SLA database while --monitor runs, and flag
-                           a 30-day availability below 99.5%
-       --otel-endpoint <url>
-                           Export OTLP/HTTP JSON traces and metrics to an
-                           OpenTelemetry collector after the run — the run
-                           duration, one span per rule, one client span per
-                           network probe, plus stellar_toml_lint_errors_total,
-                           _warnings_total, _infos_total and
-                           _duration_seconds. Give the collector's HTTP
-                           receiver (http://localhost:4318); a grpc:// URL is
-                           rejected. A collector that is down prints a warning
-                           and never changes the exit code
-       --otel-service-name <name>
-                           service.name reported to the collector (default
-                           stellar-toml-lint). Use your team or app name so the
-                           run is findable among the other jobs in the pipeline
-       --serve-mock [port] Serve the file plus mock SEP-10 /auth, SEP-24 /info,
-                           and SEP-38 /info and /prices endpoints on localhost
-                           (default port 8080). Set
-                           STELLAR_TOML_MOCK_SIGNING_SECRET to sign challenges
-                           with SIGNING_KEY
+      --verify-wasm-streaming <url>
+                          Check that a .wasm URL is served as application/wasm and
+                          benchmark instantiateStreaming against buffered compile
+      verify-archive-gpg --url <archive-url> --pubkey <key-file>
+                          [--signature-url <url>] [--trusted-fingerprint <hex>]
+                          [--format text|json] [--timeout <ms>]
+                          Checks the latest ledger checkpoint's optional .sig sidecar
+      --run-sandboxed-plugin <file.wasm>
+                          Run a third-party validator plugin inside the WASI
+                          preview 1 capability sandbox: in-memory files only,
+                          no host filesystem, fuel-metered execution
+      --sandbox-fuel <n>  Instruction budget for --run-sandboxed-plugin
+                          (default 5000000)
+      --json-schema       Print a JSON Schema (Draft 2020-12) for stellar.toml
+                          to stdout, for editor autocompletion via schema
+                          associations
+      --color / --no-color
+      --list-rules [--category <cat>] [--fixable-only]
+                          Print every rule (or a filtered subset) and exit
+      --explain <rule-id> Explain one rule with severity, spec link, and
+                          invalid/valid examples; --format json|markdown
+                          renders machine-readable documentation
+      --fix               Apply every mechanically safe autofix in place
+      --fix-interactive   Review each autofix hunk before writing changes
+                          (requires an interactive terminal)
+
+test-kms-signer OPTIONS
+  --key-id <id>       AWS KMS ARN, GCP Cloud KMS resource name, or Azure Key
+                      Vault key URL. Credentials come from the provider's
+                      standard environment variables only
+  --envelope <xdr>    Base64 transaction envelope to sign
+  --network <name>    Network passphrase (default: Stellar public network)
+  --horizon <url>     Horizon base URL for the signer weight audit
+  --account <G...>    Account to audit (default: the envelope source)
+  --signer-key <G...> Override the Stellar signer matched to the KMS key
+  --threshold <level> low, medium (default), or high
+  --no-quorum         Skip the Horizon signer weight audit
+  --no-verify         Skip local signature verification
+  --mock-fixtures <dir>
+                      Serve the Horizon audit from recorded JSON fixtures
+  --json              Emit the report as JSON
+
+      --completion <sh>   Print a shell completion script for bash, zsh, fish,
+                          powershell, nushell, or elvish
+                          (e.g. eval "$(stellar-toml-lint --completion zsh)")
+  -v, --version
+  -h, --help
+
+init-ci OPTIONS
+  --matrix <envs>     Comma-separated environments: development, staging,
+                      testnet, public (aliases: dev, stage, prod, mainnet).
+                      Default: testnet,public
+  --node <versions>   Comma-separated Node.js versions; the first is primary
+                      and uploads SARIF and the scorecard. Default: 20,22
+  --file-pattern <p>  Tenant file path; {environment} is substituted.
+                      Default: environments/{environment}/stellar.toml
+  --file <env>=<path> Override one environment's path (repeatable)
+  --output <path>     Default: .github/workflows/stellar-toml-lint-matrix.yml
+  --check-network / --no-check-network
+                      Force live link, TLS and Horizon checks on or off for
+                      every environment (default: on for testnet and public)
+  --strict            Treat warnings as failures
+  --no-sarif          Skip code scanning upload
+  --no-pr-comment     Skip the pull request scorecard bot
+  --no-cache          Skip tool and remote asset caching
+  --stdout            Print the workflow instead of writing it
+  --force             Overwrite an existing workflow file
+
+ENVIRONMENT
+  STELLAR_TOML_LINT_ASSET_CACHE=<dir>
+                      Cache fetched logos, JSON schemas and IPFS content under
+                      <dir> for 24 hours (set automatically by init-ci workflows)
 
 CONFIG
   .stellartomlrc.json    Project defaults, discovered upward from the linted
                          file's directory (from the current directory for stdin
                          and --domain), stopping at the filesystem root.
-                         Recognises "rules", "strict", and "maxWarnings".
+                         Recognises "rules", "strict", "maxWarnings", and
+                         "knownKeys" (the same names as --allow-key).
                          CLI flags always override the file; a malformed config
                          or an unknown rule id exits with code 2.
 
@@ -630,27 +1001,3425 @@ PRESETS
                          with code 2.
 
 EXIT CODES
-  0  no errors     1  errors found, or a --fail-on threshold met
-  2  bad usage, unmatched glob, or I/O failure
+  0  no errors     1  errors found     2  bad usage, unmatched glob, or I/O failure
 
 EXAMPLES
   stellar-toml-lint public/.well-known/stellar.toml
   stellar-toml-lint "accounts/*/stellar.toml"
   stellar-toml-lint --domain example.com --strict
   stellar-toml-lint --preset validator public/.well-known/stellar.toml
-  stellar-toml-lint -f summary "accounts/*/stellar.toml"
   stellar-toml-lint -f sarif > results.sarif
-  stellar-toml-lint public/.well-known/stellar.toml --readiness
-  stellar-toml-lint public/.well-known/stellar.toml --readiness -f json
-  stellar-toml-lint public/.well-known/stellar.toml --check-network \\\
   stellar-toml-lint --graph mermaid > diagram.mmd
   stellar-toml-lint --graph dot --graph-contracts > diagram.dot
   stellar-toml-lint --policy policy.yaml public/.well-known/stellar.toml
+  stellar-toml-lint --sort-keys --dry-run          # show the reorder, change nothing
+  stellar-toml-lint --sort-keys                    # apply it
   stellar-toml-lint public/.well-known/stellar.toml --check-network \\\\
     --mock-fixtures ./test/fixtures/network
+
+HORIZON COMMANDS
+  stellar-toml-lint audit-reserves --account <pubkey> [--format json]
+  stellar-toml-lint audit-rpc-feestats --urls <u1,u2>
+                          Compare getFeeStats and getVersionInfo across RPC providers
+  stellar-toml-lint audit-horizon-assets <stellar.toml>
+  stellar-toml-lint watch-effects --domain <domain> [--once]
+                          Watch privileged accounts for governance changes
+  stellar-toml-lint audit-rpc-events --rpc-url <url> --contract-id <C...>
+  stellar-toml-lint sandbox provision --network testnet|futurenet
+                          Fund an ephemeral Friendbot sandbox account
+  stellar-toml-lint audit-rpc-parity --urls <u1,u2,u3>
+  stellar-toml-lint verify-ledger-chain --file <ledger.xdr.gz>
+                          Verify LedgerHeaderHistoryEntry hash-chain continuity
+
+${COMPLIANCE_USAGE}
+${SUPPLY_CHAIN_USAGE}`;
+
+const SUBCOMMANDS = new Set([
+  ...COMPLIANCE_COMMANDS,
+  'audit-reserves',
+  'audit-rpc-feestats',
+  'audit-horizon-assets',
+  'watch-effects',
+  'audit-rpc-events',
+  'sandbox',
+  'audit-rpc-parity',
+  'verify-ledger-chain',
+  'history',
+  'export-ddl',
+  'leaderboard',
+  'attest',
+  'precompute-contract-id',
+  'decode-trace',
+  'audit-storage-keys',
+  'audit-timelock',
+  'audit-vault-inflation',
+  'audit-paymaster',
+  'audit-scval',
+  'audit-oracle-median',
+  'plan-restore',
+  'verify-passkey',
+  'estimate-bls-budget',
+  ...SUPPLY_CHAIN_COMMANDS,
+]);
+
+/** Opt-in audits that run on the parsed document, on top of the standard rules. */
+async function runExtraAudits(
+  cli: Cli,
+  parsed: Record<string, unknown>,
+  fetchImpl: typeof fetch,
+  rules: RuleOverrides,
+  domain?: string,
+): Promise<Diagnostic[]> {
+  const out: Diagnostic[] = [];
+  if (cli.auditUnicodeSecurity) out.push(...validateUnicode(parsed, { rules }));
+  if (cli.auditConsumerProtection) {
+    const result = await auditConsumerProtection(parsed, fetchImpl, {
+      rules,
+      checkReachability: cli.checkNetwork,
+    });
+    out.push(...result.diagnostics);
+    // stderr keeps machine-readable stdout formats parseable.
+    process.stderr.write(renderScorecard(result.scorecard));
+  }
+  if (cli.auditKycFsm) {
+    const result = await auditKycStateMachines(parsed, fetchImpl, { rules });
+    out.push(...result.diagnostics);
+    for (const model of result.models) process.stderr.write(renderKycDiagram(model));
+  }
+  if (cli.auditFederationSecurity) {
+    const result = await auditFederationSecurity(parsed, fetchImpl, { rules });
+    out.push(...result.diagnostics);
+    process.stderr.write(renderFederationSecurityReport(result.report));
+  }
+  if (cli.auditSep30Recovery) {
+    const result = await auditSep30Recovery(parsed, fetchImpl, { rules, probe: cli.checkNetwork });
+    out.push(...result.diagnostics);
+  }
+  if (cli.auditCors) {
+    const result = await auditCors(parsed, fetchImpl, {
+      rules,
+      ...(domain === undefined ? {} : { domain }),
+    });
+    out.push(...result.diagnostics);
+    process.stderr.write(renderCorsReport(result.report));
+  }
+  if (cli.auditAssetSecurity) {
+    const result = await auditAssetSecurity(parsed, fetchImpl, { rules });
+    out.push(...result.diagnostics);
+    process.stderr.write(renderMimeReport(result.report));
+  }
+  if (cli.auditClickjacking) {
+    const result = await auditClickjacking(parsed, fetchImpl, { rules });
+    out.push(...result.diagnostics);
+    process.stderr.write(renderClickjackingReport(result.report));
+  }
+  if (cli.verifyPromotions) {
+    const result = await verifyPromotions(parsed, fetchImpl, {
+      rules,
+      checkQuotes: cli.checkNetwork,
+    });
+    out.push(...result.diagnostics);
+  }
+  if (cli.auditSep38Volatility) {
+    const result = await verifySep38Volatility(parsed, fetchImpl, { rules });
+    out.push(...result.diagnostics);
+  }
+  if (cli.auditSep38Spreads && (cli.checkNetwork || domain !== undefined)) {
+    const result = await auditSep38QuoteDiscrepancies(parsed, fetchImpl, { rules });
+    out.push(...result.diagnostics);
+  }
+  if (cli.auditSep6Polling) {
+    const result = await auditSep6Polling(parsed, fetchImpl, {
+      rules,
+      ...(cli.transactionId === undefined ? {} : { transactionId: cli.transactionId }),
+      ...(cli.sep10Tokens[0] === undefined ? {} : { token: cli.sep10Tokens[0] }),
+    });
+    out.push(...result.diagnostics);
+  }
+  if (cli.auditSep10Jwt) {
+    const result = await auditSep10Jwt(parsed, fetchImpl, {
+      rules,
+      tokens: cli.sep10Tokens,
+      ...(domain === undefined ? {} : { expectedDomain: domain }),
+    });
+    out.push(...result.diagnostics);
+  }
+  if (cli.testSep12Upload) {
+    const result = await testSep12FileUploads(parsed, fetchImpl, {
+      rules,
+      ...(cli.sep10Tokens[0] === undefined ? {} : { token: cli.sep10Tokens[0] }),
+    });
+    out.push(...result.diagnostics);
+  }
+  if (cli.verifyFederationSrv && domain !== undefined) {
+    const result = await verifyFederationSrv(parsed, fetchImpl, {
+      rules,
+      domain,
+      probe: cli.checkNetwork,
+    });
+    out.push(...result.diagnostics);
+  }
+  if (cli.auditEsgDisclosures) {
+    const result = await auditEsgDisclosures(parsed, fetchImpl, {
+      rules,
+      checkAttestation: cli.checkNetwork,
+    });
+    out.push(...result.diagnostics);
+    process.stderr.write(renderEsgReport(result.report));
+  }
+  if (cli.verifyPorFeed) {
+    const result = await verifyPorFeeds(parsed, fetchImpl, { rules, probe: cli.checkNetwork });
+    out.push(...result.diagnostics);
+  }
+  if (cli.verifySolanaBridge) {
+    const result = await verifySolanaBridges(parsed, fetchImpl, {
+      rules,
+      probe: cli.checkNetwork,
+    });
+    out.push(...result.diagnostics);
+  }
+  if (cli.auditErc4626Vaults) {
+    const result = await auditErc4626Vaults(parsed, fetchImpl, {
+      rules,
+      probe: cli.checkNetwork,
+    });
+    out.push(...result.diagnostics);
+  }
+  if (cli.auditBridgeReplays !== undefined) {
+    out.push(
+      ...auditBridgeReplays(await readEvidence(cli.auditBridgeReplays), { rules }).diagnostics,
+    );
+  }
+  if (cli.verifyAttestations) {
+    const result = await verifyBankAttestations(parsed, fetchImpl, {
+      rules,
+      download: cli.checkNetwork,
+    });
+    out.push(...result.diagnostics);
+  }
+  if (cli.auditBurnRedemptions !== undefined) {
+    const result = auditBurnRedemptions(parsed, await readEvidence(cli.auditBurnRedemptions), {
+      rules,
+    });
+    out.push(...result.diagnostics);
+    process.stderr.write(renderBurnReport(result));
+  }
+  if (cli.auditHsts) {
+    const result = await auditHsts(parsed, fetchImpl, { rules, ...(domain ? { domain } : {}) });
+    out.push(...result.diagnostics);
+    process.stderr.write(renderHstsBadges(result));
+  }
+  if (cli.auditEmergencyPause) out.push(...auditEmergencyPause(parsed, { rules }).diagnostics);
+  if (cli.auditBridgeQuorum) {
+    const result = await auditBridgeQuorum(parsed, fetchImpl, { rules, probe: cli.checkNetwork });
+    out.push(...result.diagnostics);
+  }
+  if (cli.auditDnsTakeover) {
+    const report = await scanSubdomainTakeover(parsed, { rules, fetchImpl, domain });
+    out.push(...takeoverDiagnostics(report, rules));
+    process.stderr.write(renderTakeoverReport(report));
+  }
+  if (cli.auditSsrf) {
+    const report = await scanSsrf(parsed, { rules, fetchImpl, domain });
+    out.push(...ssrfDiagnostics(report, rules));
+    process.stderr.write(renderSsrfReport(report));
+  }
+  if (cli.auditOpenTelemetry) {
+    const verifier = new OpenTelemetryTraceValidator(
+      // Recorded fixture transport is explicitly requested; ordinary network
+      // probes use the verifier's DNS-pinned HTTPS transport.
+      cli.mockFixtures === undefined ? {} : { fetchImpl },
+    );
+    const result = await verifier.verify(parsed, rules);
+    out.push(...result.diagnostics);
+    process.stderr.write(renderTraceAuditReport(result));
+  }
+  if (cli.verifyTier1Alignment) {
+    const catalog =
+      cli.tier1Catalog === undefined
+        ? DEFAULT_TIER1_CATALOG
+        : parseTier1Catalog(JSON.parse(await readFile(cli.tier1Catalog, 'utf8')) as unknown);
+    const report = new Tier1QuorumAlignmentVerifier({ rules, catalog }).verify(parsed);
+    out.push(...report.diagnostics);
+    process.stderr.write(renderTier1AlignmentReport(report));
+  }
+  if (cli.monitorHeartbeat) {
+    const endpoints = parseValidatorEndpoints(parsed);
+    const timeoutMs = (cli.heartbeatTimeoutSeconds ?? 10) * 1000;
+    if (endpoints.length === 0) {
+      process.stderr.write(
+        '--monitor-heartbeat: no [[VALIDATORS]] endpoints with HOST/PORT were advertised.\n',
+      );
+    }
+    for (const endpoint of endpoints) {
+      const report = await new OverlayHeartbeatWatchdog({ timeoutMs }).watch({
+        host: endpoint.host,
+        port: endpoint.port,
+        ...(endpoint.publicKey === '' ? {} : { publicKey: endpoint.publicKey }),
+      });
+      // Monitoring output goes to stderr so --format json stays parseable.
+      process.stderr.write(renderHeartbeatReport(report));
+      if (report.ok) continue;
+
+      const where = endpoint.path === undefined ? 'VALIDATORS' : `${endpoint.path}.HOST`;
+      if (report.suddenClosure !== undefined) {
+        out.push({
+          rule: HEARTBEAT_SUDDEN_CLOSURE,
+          severity: 'error',
+          category: 'network',
+          message: `Overlay session with ${endpoint.rawEndpoint} closed before a heartbeat was acknowledged: ${report.suddenClosure}`,
+          path: where,
+          suggestion:
+            'Check middlebox idle timeouts and the peer logs, then reconnect and verify the peer is still in the validator set before routing consensus traffic through it.',
+        });
+      } else if (report.metrics.probesAcknowledged === 0) {
+        out.push({
+          rule: HEARTBEAT_UNRESPONSIVE,
+          severity: 'error',
+          category: 'network',
+          message: `Advertised validator ${endpoint.rawEndpoint} did not acknowledge a single heartbeat within ${timeoutMs}ms`,
+          path: where,
+          suggestion:
+            'Confirm the overlay port is reachable from your network and that the peer accepts heartbeat probes; remove it from rotation until it answers.',
+        });
+      } else if (report.metrics.erratic) {
+        out.push({
+          rule: HEARTBEAT_ERRATIC,
+          severity: 'warning',
+          category: 'network',
+          message: `Validator ${endpoint.rawEndpoint} returned erratic heartbeat responses (${report.metrics.probesMissed} missed, jitter ${report.metrics.jitterMs?.toFixed(1) ?? 'n/a'}ms)`,
+          path: where,
+          suggestion:
+            'Check the network path for packet loss before relying on this peer for quorum; stable latency matters more than the absolute value.',
+        });
+      }
+    }
+  }
+  return out;
+}
+
+/** Recorded evidence files are JSON; an unreadable one is reported by the audit as invalid. */
+async function readEvidence(path: string): Promise<unknown> {
+  try {
+    return JSON.parse(await readFile(resolve(path), 'utf8'));
+  } catch {
+    return undefined;
+  }
+}
+
+/** `stellar-toml-lint benchmark-bridge-latency --receipts <file> [--corridor <s-d>]` */
+async function benchmarkBridgeLatencyCommand(args: string[]): Promise<number> {
+  let receipts: string | undefined;
+  let corridor: string | undefined;
+  for (let i = 0; i < args.length; i++) {
+    const arg = args[i] as string;
+    if (arg === '--receipts') receipts = requireValue(args, ++i, arg);
+    else if (arg === '--corridor') corridor = requireValue(args, ++i, arg);
+    else {
+      process.stderr.write(`Unknown option ${arg} for benchmark-bridge-latency\n`);
+      return 2;
+    }
+  }
+  if (receipts === undefined) {
+    process.stderr.write(
+      'Usage: stellar-toml-lint benchmark-bridge-latency --receipts <file.json> [--corridor <source-dest>]\n',
+    );
+    return 2;
+  }
+  const result = benchmarkBridgeLatency(await readEvidence(receipts), { corridor });
+  process.stdout.write(renderLatencyReport(result.corridors));
+  for (const d of result.diagnostics)
+    process.stderr.write(`${d.severity}: ${d.message} [${d.rule}]\n`);
+  return result.diagnostics.some((d) => d.severity === 'error') ? 1 : 0;
+}
+
+/** `stellar-toml-lint audit-ciphers --domain <domain> [--port <n>]` */
+async function auditCiphersCommand(args: string[]): Promise<number> {
+  let domain: string | undefined;
+  let port: number | undefined;
+  for (let i = 0; i < args.length; i++) {
+    const arg = args[i] as string;
+    if (arg === '--domain') domain = requireValue(args, ++i, arg);
+    else if (arg === '--port') port = Number(requireValue(args, ++i, arg));
+    else {
+      process.stderr.write(`Unknown option ${arg} for audit-ciphers\n`);
+      return 2;
+    }
+  }
+  if (domain === undefined || (port !== undefined && !Number.isInteger(port))) {
+    process.stderr.write('Usage: stellar-toml-lint audit-ciphers --domain <domain> [--port <n>]\n');
+    return 2;
+  }
+  const host = domain.replace(/^https?:\/\//, '').replace(/\/.*$/, '');
+  const result = await auditTlsCiphers(host, port === undefined ? {} : { port });
+  process.stdout.write(renderCipherReport(result.report));
+  for (const d of result.diagnostics) {
+    process.stdout.write(`${d.severity}: ${d.message} [${d.rule}]\n`);
+  }
+  return result.report.grade === 'F' || result.report.grade === null ? 1 : 0;
+}
+
+/**
+ * Secrets are the one audit that halts the whole run: a leaked credential must
+ * never reach a reporter (SARIF embeds source snippets) and no further network
+ * work should happen with a compromised key in hand. All output is masked.
+ */
+async function auditSecretsOrHalt(
+  parsed: Record<string, unknown> | undefined,
+  source: string | undefined,
+  rules: RuleOverrides,
+): Promise<number | undefined> {
+  const result = scanSecrets(source ?? '', parsed, { rules });
+  if (!result.halt) return undefined;
+  process.stderr.write(renderSecretReport(result));
+  return 1;
+}
+
+/** `stellar-toml-lint audit-clawbacks --asset CODE:ISSUER [--horizon <url>] [--format json|markdown]` */
+async function auditClawbacks(args: string[]): Promise<number> {
+  let asset: string | undefined;
+  let horizon = DEFAULT_HORIZON;
+  let format = 'markdown';
+  for (let i = 0; i < args.length; i++) {
+    const arg = args[i] as string;
+    if (arg === '--asset') asset = requireValue(args, ++i, arg);
+    else if (arg === '--horizon') horizon = requireValue(args, ++i, arg);
+    else if (arg === '--format') format = requireValue(args, ++i, arg);
+    else {
+      process.stderr.write(`Unknown option ${arg} for audit-clawbacks\n`);
+      return 2;
+    }
+  }
+  if (asset === undefined || (format !== 'json' && format !== 'markdown')) {
+    process.stderr.write(
+      'Usage: stellar-toml-lint audit-clawbacks --asset <code:issuer> [--horizon <url>] [--format json|markdown]\n',
+    );
+    return 2;
+  }
+  try {
+    const report = await new ClawbackAuditTrailGenerator(fetch, horizon).generate(
+      parseAsset(asset),
+    );
+    process.stdout.write(
+      format === 'json' ? renderClawbackJson(report) : renderClawbackMarkdown(report),
+    );
+    return report.unreferenced > 0 ? 1 : 0;
+  } catch (error) {
+    process.stderr.write(`${message(error)}\n`);
+    return 2;
+  }
+}
+
+/** `stellar-toml-lint dispatch-alert --webhook <url> --type slack|discord|pagerduty ...` */
+async function dispatchAlert(args: string[]): Promise<number> {
+  let webhook: string | undefined;
+  let type: IncidentChannel | undefined;
+  let severity: IncidentSeverity = 'warning';
+  let title = 'stellar-toml-lint alert';
+  let summary: string | undefined;
+  let source: string | undefined;
+  let rule: string | undefined;
+  let dedupKey: string | undefined;
+  let routingKey: string | undefined;
+  let throttleMs: number | undefined;
+  let resolved = false;
+
+  for (let i = 0; i < args.length; i++) {
+    const arg = args[i] as string;
+    if (arg === '--webhook') webhook = requireValue(args, ++i, arg);
+    else if (arg === '--type') type = requireValue(args, ++i, arg) as IncidentChannel;
+    else if (arg === '--severity') severity = requireValue(args, ++i, arg) as IncidentSeverity;
+    else if (arg === '--title') title = requireValue(args, ++i, arg);
+    else if (arg === '--summary') summary = requireValue(args, ++i, arg);
+    else if (arg === '--source') source = requireValue(args, ++i, arg);
+    else if (arg === '--rule') rule = requireValue(args, ++i, arg);
+    else if (arg === '--dedup-key') dedupKey = requireValue(args, ++i, arg);
+    else if (arg === '--routing-key') routingKey = requireValue(args, ++i, arg);
+    else if (arg === '--throttle-ms') throttleMs = Number(requireValue(args, ++i, arg));
+    else if (arg === '--resolve') resolved = true;
+    else {
+      process.stderr.write(`Unknown option ${arg} for dispatch-alert\n`);
+      return 2;
+    }
+  }
+
+  if (webhook === undefined || type === undefined) {
+    process.stderr.write(
+      'Usage: stellar-toml-lint dispatch-alert --webhook <url> --type slack|discord|pagerduty ' +
+        '[--severity critical|error|warning|info] [--title <text>] [--resolve]\n',
+    );
+    return 2;
+  }
+  if (type !== 'slack' && type !== 'discord' && type !== 'pagerduty') {
+    process.stderr.write(`Unknown alert type "${type}". Expected slack, discord, or pagerduty.\n`);
+    return 2;
+  }
+
+  const dispatcher = new IncidentWebhookDispatcher({
+    ...(throttleMs !== undefined ? { throttleMs } : {}),
+  });
+  const targets = {
+    ...(type === 'slack'
+      ? { slack: webhook }
+      : type === 'discord'
+        ? { discord: webhook }
+        : { pagerduty: webhook }),
+    ...(routingKey !== undefined ? { pagerdutyRoutingKey: routingKey } : {}),
+  };
+  const incident = {
+    title,
+    severity,
+    ...(summary !== undefined ? { summary } : {}),
+    ...(source !== undefined ? { source } : {}),
+    ...(rule !== undefined ? { rule } : {}),
+    ...(dedupKey !== undefined ? { dedupKey } : {}),
+  };
+
+  const deliveries = resolved
+    ? await dispatcher.resolve(incident, targets)
+    : await dispatcher.dispatch(incident, targets, { force: true });
+  process.stdout.write(renderIncidentReport(deliveries));
+  return deliveries.every((delivery) => delivery.ok) ? 0 : 1;
+}
+
+/** `stellar-toml-lint --audit-offline-pwa <sw.js|manifest.json>` */
+async function auditOfflinePwa(input: string): Promise<number> {
+  const path = resolve(input);
+  const readOptional = async (candidate: string): Promise<string | undefined> => {
+    try {
+      return await readFile(candidate, 'utf8');
+    } catch {
+      return undefined;
+    }
+  };
+
+  try {
+    const source = await readFile(path, 'utf8');
+    const isManifest = path.toLowerCase().endsWith('.json');
+    const serviceWorkerSource = isManifest
+      ? ((await readOptional(resolve(dirname(path), 'sw.js'))) ??
+        (await readOptional(resolve(dirname(path), 'service-worker.js'))) ??
+        '')
+      : source;
+    const manifestSource = isManifest
+      ? source
+      : ((await readOptional(resolve(dirname(path), 'manifest.json'))) ?? '{}');
+
+    const result = validateOfflinePwa(serviceWorkerSource, manifestSource);
+    process.stdout.write(renderOfflineReport(result));
+    return result.ok ? 0 : 1;
+  } catch (error) {
+    process.stderr.write(`${message(error)}\n`);
+    return 2;
+  }
+}
+
+/** `stellar-toml-lint --audit-edge-compatibility <bundle.js>` */
+async function auditEdgeCompatibility(input: string): Promise<number> {
+  try {
+    const source = await readFile(resolve(input), 'utf8');
+    const result = verifyEdgeCompatibility(source);
+    process.stdout.write(renderEdgeReport(result));
+    return result.compatible ? 0 : 1;
+  } catch (error) {
+    process.stderr.write(`${message(error)}\n`);
+    return 2;
+  }
+}
+
+/** `stellar-toml-lint sync-directory --feed <url|file> [--format text|json]` */
+async function syncDirectory(args: string[]): Promise<number> {
+  let feed: string | undefined;
+  let format: 'text' | 'json' = 'text';
+  let concurrency = 8;
+  let timeoutMs = 10_000;
+
+  for (let i = 0; i < args.length; i++) {
+    const arg = args[i] as string;
+    if (arg === '--feed') feed = requireValue(args, ++i, arg);
+    else if (arg === '--format') {
+      const value = requireValue(args, ++i, arg);
+      if (value !== 'text' && value !== 'json') {
+        process.stderr.write(`Unknown format "${value}". Expected text or json.\n`);
+        return 2;
+      }
+      format = value;
+    } else if (arg === '--concurrency') {
+      const value = Number(requireValue(args, ++i, arg));
+      if (!Number.isInteger(value) || value < 1) {
+        process.stderr.write('--concurrency expects a positive integer.\n');
+        return 2;
+      }
+      concurrency = value;
+    } else if (arg === '--timeout') {
+      const value = Number(requireValue(args, ++i, arg));
+      if (!Number.isFinite(value) || value <= 0) {
+        process.stderr.write('--timeout expects a positive number of milliseconds.\n');
+        return 2;
+      }
+      timeoutMs = value;
+    } else {
+      process.stderr.write(`Unknown option ${arg} for sync-directory\n`);
+      return 2;
+    }
+  }
+
+  if (feed === undefined) {
+    process.stderr.write(
+      'Usage: stellar-toml-lint sync-directory --feed <url|file> [--format text|json] ' +
+        '[--concurrency <n>] [--timeout <ms>]\n',
+    );
+    return 2;
+  }
+
+  try {
+    let payload: unknown;
+    if (/^https?:\/\//i.test(feed)) {
+      const response = await fetch(feed);
+      if (!response.ok) throw new Error(`Could not fetch ${feed}: HTTP ${response.status}`);
+      payload = await response.json();
+    } else {
+      payload = JSON.parse(await readFile(resolve(feed), 'utf8'));
+    }
+
+    const parsedFeed = parseDirectoryFeed(payload);
+    const report = await new DirectorySyncVerifier({ concurrency, timeoutMs }).verify(
+      parsedFeed.anchors,
+      feed,
+    );
+    process.stdout.write(
+      format === 'json'
+        ? `${JSON.stringify(report, null, 2)}\n`
+        : renderDirectorySyncReport(report),
+    );
+    for (const problem of parsedFeed.problems) process.stderr.write(`feed: ${problem}\n`);
+    return report.ok ? 0 : 1;
+  } catch (error) {
+    process.stderr.write(`${message(error)}\n`);
+    return 2;
+  }
+}
+
+async function readArchivePublicKey(input: string): Promise<string> {
+  const maxBytes = 1024 * 1024;
+  if (input.includes('-----BEGIN PGP PUBLIC KEY BLOCK-----')) {
+    if (Buffer.byteLength(input, 'utf8') > maxBytes) {
+      throw new Error('The supplied public key exceeds the 1 MiB size limit');
+    }
+    return input;
+  }
+
+  const stream = createReadStream(resolve(input));
+  const chunks: Buffer[] = [];
+  let size = 0;
+  try {
+    for await (const chunk of stream) {
+      const bytes = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+      size += bytes.length;
+      if (size > maxBytes) {
+        throw new Error('The public key file exceeds the 1 MiB size limit');
+      }
+      chunks.push(bytes);
+    }
+  } finally {
+    stream.destroy();
+  }
+  return Buffer.concat(chunks, size).toString('utf8');
+}
+
+/** `stellar-toml-lint verify-archive-gpg --url <archive-url> --pubkey <key-file>` */
+async function verifyArchiveGpgCommand(args: string[]): Promise<number> {
+  let archiveUrl: string | undefined;
+  let publicKeyInput: string | undefined;
+  let signatureUrl: string | undefined;
+  let trustedFingerprint: string | undefined;
+  let format: 'text' | 'json' = 'text';
+  let timeoutMs = 10_000;
+
+  try {
+    for (let index = 0; index < args.length; index++) {
+      const arg = args[index] as string;
+      if (arg === '--url') archiveUrl = requireValue(args, ++index, arg);
+      else if (arg === '--pubkey') publicKeyInput = requireValue(args, ++index, arg);
+      else if (arg === '--signature-url') signatureUrl = requireValue(args, ++index, arg);
+      else if (arg === '--trusted-fingerprint') {
+        trustedFingerprint = requireValue(args, ++index, arg);
+      } else if (arg === '--format') {
+        const value = requireValue(args, ++index, arg);
+        if (value !== 'text' && value !== 'json') {
+          process.stderr.write(`Unknown format "${value}". Expected text or json.\n`);
+          return 2;
+        }
+        format = value;
+      } else if (arg === '--timeout') {
+        timeoutMs = Number(requireValue(args, ++index, arg));
+        if (!Number.isInteger(timeoutMs) || timeoutMs < 1 || timeoutMs > 120_000) {
+          process.stderr.write('--timeout expects an integer from 1 to 120000 milliseconds.\n');
+          return 2;
+        }
+      } else {
+        process.stderr.write(`Unknown option ${arg} for verify-archive-gpg\n`);
+        return 2;
+      }
+    }
+  } catch (error) {
+    process.stderr.write(`${message(error)}\n`);
+    return 2;
+  }
+
+  if (archiveUrl === undefined || publicKeyInput === undefined) {
+    process.stderr.write(
+      'Usage: stellar-toml-lint verify-archive-gpg --url <archive-url> --pubkey <key-file> ' +
+        '[--signature-url <url>] [--trusted-fingerprint <hex>] [--format text|json]\n',
+    );
+    return 2;
+  }
+
+  try {
+    const publicKey = await readArchivePublicKey(publicKeyInput);
+    const verifier = new ArchiveGpgVerifier({ timeoutMs });
+    const result = await verifier.verifyArchive({
+      archiveUrl,
+      publicKey,
+      ...(signatureUrl === undefined ? {} : { signatureUrl }),
+      ...(trustedFingerprint === undefined ? {} : { trustedFingerprint }),
+    });
+    if (format === 'json') {
+      process.stdout.write(`${JSON.stringify(result, null, 2)}\n`);
+    } else {
+      process.stdout.write(`Archive GPG verification: ${result.status.toUpperCase()}\n`);
+      if (result.checkpointSequence !== undefined) {
+        process.stdout.write(`Checkpoint ledger: ${result.checkpointSequence}\n`);
+      }
+      if (result.payloadUrl !== undefined) process.stdout.write(`Payload: ${result.payloadUrl}\n`);
+      if (result.signatureUrl !== undefined) {
+        process.stdout.write(`Signature: ${result.signatureUrl}\n`);
+      }
+      for (const signer of result.signers) {
+        process.stdout.write(
+          `Signing key: ${signer.fingerprint} (${signer.algorithm}${signer.keyBits === undefined ? '' : `, ${signer.keyBits} bits`})\n`,
+        );
+        process.stdout.write(`Primary key: ${signer.primaryFingerprint}\n`);
+      }
+      process.stdout.write(
+        `Cryptographic verification: ${result.cryptographicallyValid ? 'VALID' : 'FAILED'}\n`,
+      );
+      process.stdout.write(`Operator identity trust: ${result.identityTrust.toUpperCase()}\n`);
+      if (result.error !== undefined) process.stdout.write(`Result: ${result.error}\n`);
+    }
+    return result.ok ? 0 : 1;
+  } catch (error) {
+    process.stderr.write(`${message(error)}\n`);
+    return 2;
+  }
+}
+
+/** `stellar-toml-lint audit-wasm-simd --file <path.wasm> [--json]` */
+async function auditWasmSimd(args: string[]): Promise<number> {
+  let file: string | undefined;
+  let json = false;
+
+  for (let i = 0; i < args.length; i++) {
+    const arg = args[i] as string;
+    if (arg === '--file') file = requireValue(args, ++i, arg);
+    else if (arg === '--json') json = true;
+    else {
+      process.stderr.write(`Unknown option ${arg} for audit-wasm-simd\n`);
+      return 2;
+    }
+  }
+
+  if (file === undefined) {
+    process.stderr.write('Usage: stellar-toml-lint audit-wasm-simd --file <path.wasm> [--json]\n');
+    return 2;
+  }
+
+  try {
+    const bytes = new Uint8Array(await readFile(resolve(file)));
+    const report = auditWasmBinary(bytes, { file });
+    process.stdout.write(json ? `${JSON.stringify(report, null, 2)}\n` : renderSimdReport(report));
+    return report.findings.some((finding) => finding.severity === 'error') ? 1 : 0;
+  } catch (error) {
+    process.stderr.write(`${message(error)}\n`);
+    return 2;
+  }
+}
+
+const BUN_AUDIT_EXTENSIONS = ['.ts', '.mts', '.js', '.mjs'];
+
+/** Source files under `dir`, skipping declarations, tests and dependencies. */
+async function collectBunAuditSources(dir: string): Promise<{ path: string; source: string }[]> {
+  const files: { path: string; source: string }[] = [];
+  const entries = await readdir(dir, { withFileTypes: true });
+  for (const entry of entries) {
+    const path = join(dir, entry.name);
+    if (entry.isDirectory()) {
+      if (entry.name !== 'node_modules' && !entry.name.startsWith('.')) {
+        files.push(...(await collectBunAuditSources(path)));
+      }
+    } else if (
+      BUN_AUDIT_EXTENSIONS.some((extension) => entry.name.endsWith(extension)) &&
+      !entry.name.endsWith('.d.ts') &&
+      !/\.test\.[cm]?[jt]s$/.test(entry.name)
+    ) {
+      files.push({ path, source: await readFile(path, 'utf8') });
+    }
+  }
+  return files;
+}
+
+/** `stellar-toml-lint audit-bun-compat [--root <dir>] [--json] [--strict]` */
+async function auditBunCompatCommand(args: string[]): Promise<number> {
+  let root = '.';
+  let json = false;
+  let strict = false;
+
+  for (let i = 0; i < args.length; i++) {
+    const arg = args[i] as string;
+    if (arg === '--root') root = requireValue(args, ++i, arg);
+    else if (arg === '--json') json = true;
+    else if (arg === '--strict') strict = true;
+    else {
+      process.stderr.write(
+        `Unknown option ${arg} for audit-bun-compat\nUsage: stellar-toml-lint audit-bun-compat [--root <dir>] [--json] [--strict]\n`,
+      );
+      return 2;
+    }
+  }
+
+  try {
+    const base = resolve(root);
+    const packageJson = JSON.parse(await readFile(join(base, 'package.json'), 'utf8')) as unknown;
+    // Audit the sources when they ship, otherwise the built output Bun will run.
+    const sourceDir = (await stat(join(base, 'src')).catch(() => undefined))?.isDirectory()
+      ? join(base, 'src')
+      : join(base, 'dist');
+    const files = (await collectBunAuditSources(sourceDir)).map((file) => ({
+      ...file,
+      path: file.path.slice(base.length + 1).replace(/\\/g, '/'),
+    }));
+    const report = new BunCompatibilityVerifier({ strict }).verify({ packageJson, files });
+    process.stdout.write(json ? `${JSON.stringify(report, null, 2)}\n` : renderBunReport(report));
+    return report.ok ? 0 : 1;
+  } catch (error) {
+    process.stderr.write(`${message(error)}\n`);
+    return 2;
+  }
+}
+
+/** `stellar-toml-lint audit-wasm-memory --file <path.wasm> [--json]` */
+async function auditWasmMemory(args: string[]): Promise<number> {
+  let file: string | undefined;
+  let json = false;
+  let maxInitialPages: number | undefined;
+  let maxStackSlots: number | undefined;
+
+  for (let i = 0; i < args.length; i++) {
+    const arg = args[i] as string;
+    if (arg === '--file') file = requireValue(args, ++i, arg);
+    else if (arg === '--json' || arg === '--format') {
+      if (arg === '--json') json = true;
+      else {
+        const format = requireValue(args, ++i, arg);
+        if (format !== 'text' && format !== 'json') {
+          process.stderr.write(`Unknown format ${format} for audit-wasm-memory\n`);
+          return 2;
+        }
+        json = format === 'json';
+      }
+    } else if (arg === '--max-initial-pages') {
+      maxInitialPages = Number(requireValue(args, ++i, arg));
+    } else if (arg === '--max-stack-slots') {
+      maxStackSlots = Number(requireValue(args, ++i, arg));
+    } else {
+      process.stderr.write(`Unknown option ${arg} for audit-wasm-memory\n`);
+      return 2;
+    }
+  }
+
+  if (file === undefined) {
+    process.stderr.write(
+      'Usage: stellar-toml-lint audit-wasm-memory --file <path.wasm> [--format text|json]\n',
+    );
+    return 2;
+  }
+
+  try {
+    const bytes = new Uint8Array(await readFile(resolve(file)));
+    const report = analyzeWasmMemory(bytes, {
+      file,
+      ...(maxInitialPages !== undefined ? { maxInitialPages } : {}),
+      ...(maxStackSlots !== undefined ? { maxStackSlots } : {}),
+    });
+    process.stdout.write(
+      json ? `${JSON.stringify(report, null, 2)}\n` : renderMemoryHazardReport(report),
+    );
+    return report.findings.some((finding) => finding.severity === 'error') ? 1 : 0;
+  } catch (error) {
+    process.stderr.write(`${message(error)}\n`);
+    return 2;
+  }
+}
+
+/** `stellar-toml-lint auth-tree --xdr <txEnvelopeXdr> [--format text|json]` */
+async function authTreeCommand(args: string[]): Promise<number> {
+  let envelope: string | undefined;
+  let file: string | undefined;
+  let networkPassphrase: string | undefined;
+  let rpcUrl: string | undefined;
+  let latestLedger: number | undefined;
+  let json = false;
+  const authorizedIdentities: string[] = [];
+  const allowedContracts: string[] = [];
+
+  for (let i = 0; i < args.length; i++) {
+    const arg = args[i] as string;
+    if (arg === '--xdr') envelope = requireValue(args, ++i, arg);
+    else if (arg === '--file') file = requireValue(args, ++i, arg);
+    else if (arg === '--network') networkPassphrase = requireValue(args, ++i, arg);
+    else if (arg === '--rpc-url') rpcUrl = requireValue(args, ++i, arg);
+    else if (arg === '--latest-ledger') latestLedger = Number(requireValue(args, ++i, arg));
+    else if (arg === '--signing-key' || arg === '--authorized-identity') {
+      authorizedIdentities.push(requireValue(args, ++i, arg));
+    } else if (arg === '--allow-contract') allowedContracts.push(requireValue(args, ++i, arg));
+    else if (arg === '--json' || arg === '--format') {
+      if (arg === '--json') json = true;
+      else {
+        const format = requireValue(args, ++i, arg);
+        if (format !== 'text' && format !== 'json') {
+          process.stderr.write(`Unknown format ${format} for auth-tree\n`);
+          return 2;
+        }
+        json = format === 'json';
+      }
+    } else {
+      process.stderr.write(`Unknown option ${arg} for auth-tree\n`);
+      return 2;
+    }
+  }
+
+  if (envelope === undefined && file === undefined) {
+    process.stderr.write(
+      'Usage: stellar-toml-lint auth-tree --xdr <txEnvelopeXdr> [--network <passphrase>] [--rpc-url <url>] [--format text|json]\n',
+    );
+    return 2;
+  }
+
+  try {
+    const source = envelope ?? (await readFile(resolve(file as string), 'utf8')).trim();
+    const simulator = new AuthTreeSimulator({
+      ...(networkPassphrase !== undefined ? { networkPassphrase } : {}),
+      ...(rpcUrl !== undefined ? { rpcUrl } : {}),
+      ...(latestLedger !== undefined ? { latestLedger } : {}),
+      authorizedIdentities,
+      allowedContracts,
+    });
+    const report = await simulator.simulate(source);
+    process.stdout.write(
+      json ? `${JSON.stringify(report, null, 2)}\n` : renderAuthTreeReport(report),
+    );
+    return report.ok ? 0 : 1;
+  } catch (error) {
+    process.stderr.write(`${message(error)}\n`);
+    return 2;
+  }
+}
+
+/**
+ * `stellar-toml-lint simulate-merge --source <G...> --dest <G...> [--horizon <url>]
+ * [--source-snapshot <file>] [--dest-snapshot <file>] [--ledger <n>] [--format text|json]`
+ *
+ * Exit 0 when an AccountMergeOp would succeed now, 1 when it would not, 2 for a usage error or
+ * an account that cannot be read.
+ */
+async function simulateMergeCommand(args: string[]): Promise<number> {
+  let source: string | undefined;
+  let destination: string | undefined;
+  let sourceSnapshotPath: string | undefined;
+  let destSnapshotPath: string | undefined;
+  let horizon: string | undefined;
+  let ledger: string | undefined;
+  let json = false;
+
+  try {
+    for (let i = 0; i < args.length; i++) {
+      const arg = args[i] as string;
+      if (arg === '--source') source = requireValue(args, ++i, arg);
+      else if (arg === '--dest' || arg === '--destination')
+        destination = requireValue(args, ++i, arg);
+      else if (arg === '--source-snapshot') sourceSnapshotPath = requireValue(args, ++i, arg);
+      else if (arg === '--dest-snapshot') destSnapshotPath = requireValue(args, ++i, arg);
+      else if (arg === '--horizon') horizon = requireValue(args, ++i, arg);
+      else if (arg === '--ledger') ledger = requireValue(args, ++i, arg);
+      else if (arg === '--json') json = true;
+      else if (arg === '--format') {
+        const format = requireValue(args, ++i, arg);
+        if (format !== 'text' && format !== 'json') {
+          process.stderr.write(`Unknown format ${format} for simulate-merge\n`);
+          return 2;
+        }
+        json = format === 'json';
+      } else {
+        process.stderr.write(`Unknown option ${arg} for simulate-merge\n`);
+        return 2;
+      }
+    }
+
+    if (source === undefined || destination === undefined) {
+      process.stderr.write(
+        'Usage: stellar-toml-lint simulate-merge --source <G...> --dest <G...> [--horizon <url>] [--source-snapshot <file>] [--dest-snapshot <file>] [--ledger <n>] [--format text|json]\n',
+      );
+      return 2;
+    }
+    if (ledger !== undefined && !/^\d+$/.test(ledger)) {
+      process.stderr.write('--ledger must be a ledger sequence number\n');
+      return 2;
+    }
+
+    const readSnapshot = async (
+      path: string,
+    ): Promise<ReturnType<typeof parseAccountSnapshot> | null> => {
+      const raw: unknown = JSON.parse(await readFile(resolve(path), 'utf8'));
+      return raw === null ? null : parseAccountSnapshot(raw, path);
+    };
+    const sourceSnapshot =
+      sourceSnapshotPath !== undefined ? await readSnapshot(sourceSnapshotPath) : undefined;
+    if (sourceSnapshot === null)
+      throw new Error(`${sourceSnapshotPath}: the source account must exist`);
+    const destinationSnapshot =
+      destSnapshotPath !== undefined ? await readSnapshot(destSnapshotPath) : undefined;
+
+    const simulator = new AccountMergeSimulator(
+      horizon !== undefined ? { horizonUrl: horizon } : {},
+    );
+    const report = await simulator.run({
+      source,
+      destination,
+      ...(sourceSnapshot !== undefined ? { sourceSnapshot } : {}),
+      ...(destinationSnapshot !== undefined ? { destinationSnapshot } : {}),
+      ...(ledger !== undefined ? { ledgerSequence: BigInt(ledger) } : {}),
+    });
+    process.stdout.write(json ? `${JSON.stringify(report, null, 2)}\n` : renderMergeReport(report));
+    return report.mergeable ? 0 : 1;
+  } catch (error) {
+    process.stderr.write(`${message(error)}\n`);
+    return 2;
+  }
+}
+
+/** Files whose envelopes an `--envelopes` argument names: a glob, a directory, or one file. */
+async function expandEnvelopePaths(pattern: string): Promise<string[]> {
+  if (hasMagic(pattern)) {
+    const matches = await expandGlob(pattern);
+    if (matches.length === 0) throw new Error(`No files matched "${pattern}".`);
+    return matches;
+  }
+  const info = await stat(resolve(pattern)).catch(() => undefined);
+  if (info === undefined) throw new Error(`Cannot read "${pattern}".`);
+  if (!info.isDirectory()) return [pattern];
+  const entries = await readdir(resolve(pattern), { withFileTypes: true });
+  const files = entries
+    .filter((e) => e.isFile() && !e.name.startsWith('.'))
+    .map((e) => join(pattern, e.name))
+    .sort();
+  if (files.length === 0) throw new Error(`The directory "${pattern}" holds no files.`);
+  return files;
+}
+
+/**
+ * `stellar-toml-lint audit-bump-seq --current-seq <n> --bump-to <m> [--envelopes <glob|dir>]
+ * [--account <G...>] [--network <name|passphrase>] [--warn-headroom <n>] [--format text|json]`
+ *
+ * Exit 0 when the bump is safe, 1 when it has an error finding (a no-op or backward bump, or
+ * one that exhausts the sequence space), 2 for a usage error.
+ */
+async function auditBumpSeqCommand(args: string[]): Promise<number> {
+  let currentSeq: string | undefined;
+  let bumpTo: string | undefined;
+  let account: string | undefined;
+  let network: string | undefined;
+  let warnHeadroom: string | undefined;
+  const patterns: string[] = [];
+  let json = false;
+
+  try {
+    for (let i = 0; i < args.length; i++) {
+      const arg = args[i] as string;
+      // Sequence numbers are read raw: a "-5" must fail as a bad number, not as a missing value.
+      if (arg === '--current-seq') currentSeq = args[++i];
+      else if (arg === '--bump-to') bumpTo = args[++i];
+      else if (arg === '--warn-headroom') warnHeadroom = requireValue(args, ++i, arg);
+      else if (arg === '--account') account = requireValue(args, ++i, arg);
+      else if (arg === '--network') network = requireValue(args, ++i, arg);
+      else if (arg === '--envelopes') patterns.push(requireValue(args, ++i, arg));
+      else if (arg === '--json') json = true;
+      else if (arg === '--format') {
+        const format = requireValue(args, ++i, arg);
+        if (format !== 'text' && format !== 'json') {
+          process.stderr.write(`Unknown format ${format} for audit-bump-seq\n`);
+          return 2;
+        }
+        json = format === 'json';
+      } else {
+        process.stderr.write(`Unknown option ${arg} for audit-bump-seq\n`);
+        return 2;
+      }
+    }
+
+    if (currentSeq === undefined || bumpTo === undefined) {
+      process.stderr.write(
+        'Usage: stellar-toml-lint audit-bump-seq --current-seq <n> --bump-to <m> [--envelopes <glob|dir>] [--account <G...>] [--network public|testnet|futurenet|<passphrase>] [--format text|json]\n',
+      );
+      return 2;
+    }
+
+    const envelopes: EnvelopeInput[] = [];
+    for (const pattern of patterns) {
+      for (const path of await expandEnvelopePaths(pattern)) {
+        envelopes.push(...parseEnvelopeFile(path, await readFile(resolve(path), 'utf8')));
+      }
+    }
+
+    const analyzer = new BumpSequenceAnalyzer({
+      ...(network !== undefined ? { networkPassphrase: resolveNetworkPassphrase(network) } : {}),
+      ...(warnHeadroom !== undefined
+        ? { warnHeadroom: parseSequence('--warn-headroom', warnHeadroom) }
+        : {}),
+    });
+    const report = analyzer.analyze({
+      currentSeq,
+      bumpTo,
+      envelopes,
+      ...(account !== undefined ? { account } : {}),
+    });
+    process.stdout.write(json ? `${JSON.stringify(report, null, 2)}\n` : analyzer.render(report));
+    return report.ok ? 0 : 1;
+  } catch (error) {
+    process.stderr.write(`${message(error)}\n`);
+    return 2;
+  }
+}
+
+/** `stellar-toml-lint audit-signature-replay --file <path.wasm> [--json]` */
+async function auditSignatureReplayCommand(args: string[]): Promise<number> {
+  let file: string | undefined;
+  let json = false;
+
+  for (let i = 0; i < args.length; i++) {
+    const arg = args[i] as string;
+    if (arg === '--file') file = requireValue(args, ++i, arg);
+    else if (arg === '--json' || arg === '--format') {
+      if (arg === '--json') json = true;
+      else {
+        const format = requireValue(args, ++i, arg);
+        if (format !== 'text' && format !== 'json') {
+          process.stderr.write(`Unknown format ${format} for audit-signature-replay\n`);
+          return 2;
+        }
+        json = format === 'json';
+      }
+    } else {
+      process.stderr.write(`Unknown option ${arg} for audit-signature-replay\n`);
+      return 2;
+    }
+  }
+
+  if (file === undefined) {
+    process.stderr.write(
+      'Usage: stellar-toml-lint audit-signature-replay --file <path.wasm> [--format text|json]\n',
+    );
+    return 2;
+  }
+
+  try {
+    const bytes = new Uint8Array(await readFile(resolve(file)));
+    const report = auditSignatureReplay(bytes, { file });
+    process.stdout.write(
+      json ? `${JSON.stringify(report, null, 2)}\n` : renderSignatureReplayReport(report),
+    );
+    return report.findings.some((finding) => finding.severity === 'error') ? 1 : 0;
+  } catch (error) {
+    process.stderr.write(`${message(error)}\n`);
+    return 2;
+  }
+}
+
+const VERIFY_PROVENANCE_USAGE = `stellar-toml-lint verify-provenance --artifact <file> --provenance <file> [options]
+
+Verify an in-toto / Sigstore provenance document against an artifact and grade
+its SLSA build level.
+
+OPTIONS
+      --artifact <file>              Artifact the attestation describes (required)
+      --provenance <file>            DSSE envelope, Sigstore bundle, or *.intoto.jsonl (required)
+      --expected-builder <id>        Require this builder identity
+      --expected-repository <repo>   Require this source repository
+      --expected-commit <sha>        Require this source commit
+      --expected-trigger <event>     Require this workflow trigger (push, release, …)
+      --trusted-key <pem|file>       Public key allowed to sign provenance (repeatable)
+      --trusted-certificate <sha256> Allowed signing certificate fingerprint (repeatable)
+      --trusted-root <pem|file>      Root CA the bundle chain must terminate in (repeatable)
+      --require-level <0|1|2|3>      Minimum SLSA level (default 1)
+      --json                         Print the structured report as JSON
 `;
 
+/** `stellar-toml-lint verify-provenance --artifact <file> --provenance <file>` */
+async function verifyProvenance(args: string[]): Promise<number> {
+  let artifactPath: string | undefined;
+  let provenancePath: string | undefined;
+  let json = false;
+  let requiredLevel: SlsaLevel | undefined;
+  let expectedBuilderId: string | undefined;
+  let expectedSourceRepository: string | undefined;
+  let expectedCommitSha: string | undefined;
+  let expectedWorkflowTrigger: string | undefined;
+  const trustedPublicKeys: string[] = [];
+  const trustedCertificateSha256: string[] = [];
+  const trustedRootCertificates: string[] = [];
+
+  for (let i = 0; i < args.length; i++) {
+    const arg = args[i] as string;
+    if (arg === '-h' || arg === '--help') {
+      process.stdout.write(VERIFY_PROVENANCE_USAGE);
+      return 0;
+    } else if (arg === '--artifact') artifactPath = requireValue(args, ++i, arg);
+    else if (arg === '--provenance') provenancePath = requireValue(args, ++i, arg);
+    else if (arg === '--json') json = true;
+    else if (arg === '--expected-builder') expectedBuilderId = requireValue(args, ++i, arg);
+    else if (arg === '--expected-repository') {
+      expectedSourceRepository = requireValue(args, ++i, arg);
+    } else if (arg === '--expected-commit') expectedCommitSha = requireValue(args, ++i, arg);
+    else if (arg === '--expected-trigger') {
+      expectedWorkflowTrigger = requireValue(args, ++i, arg);
+    } else if (arg === '--trusted-key') {
+      const value = requireValue(args, ++i, arg);
+      trustedPublicKeys.push(
+        value.includes('BEGIN PUBLIC KEY') ? value : await readFile(resolve(value), 'utf8'),
+      );
+    } else if (arg === '--trusted-certificate') {
+      trustedCertificateSha256.push(requireValue(args, ++i, arg));
+    } else if (arg === '--trusted-root') {
+      const value = requireValue(args, ++i, arg);
+      trustedRootCertificates.push(
+        value.includes('BEGIN CERTIFICATE') ? value : await readFile(resolve(value), 'utf8'),
+      );
+    } else if (arg === '--require-level') {
+      const value = Number(requireValue(args, ++i, arg));
+      if (value !== 0 && value !== 1 && value !== 2 && value !== 3) {
+        process.stderr.write('--require-level expects 0, 1, 2, or 3.\n');
+        return 2;
+      }
+      requiredLevel = value;
+    } else {
+      process.stderr.write(`Unknown option ${arg} for verify-provenance\n`);
+      return 2;
+    }
+  }
+
+  if (artifactPath === undefined || provenancePath === undefined) {
+    process.stderr.write(VERIFY_PROVENANCE_USAGE);
+    return 2;
+  }
+
+  try {
+    const artifact = new Uint8Array(await readFile(resolve(artifactPath)));
+    const provenance = await readFile(resolve(provenancePath), 'utf8');
+    const report = verifySlsaProvenance(artifact, provenance, {
+      artifactName: basename(artifactPath),
+      ...(requiredLevel !== undefined ? { requiredLevel } : {}),
+      ...(expectedBuilderId !== undefined ? { expectedBuilderId } : {}),
+      ...(expectedSourceRepository !== undefined ? { expectedSourceRepository } : {}),
+      ...(expectedCommitSha !== undefined ? { expectedCommitSha } : {}),
+      ...(expectedWorkflowTrigger !== undefined ? { expectedWorkflowTrigger } : {}),
+      ...(trustedPublicKeys.length > 0 ? { trustedPublicKeys } : {}),
+      ...(trustedCertificateSha256.length > 0 ? { trustedCertificateSha256 } : {}),
+      ...(trustedRootCertificates.length > 0 ? { trustedRootCertificates } : {}),
+    });
+    process.stdout.write(
+      json ? `${JSON.stringify(report, null, 2)}\n` : renderProvenanceReport(report),
+    );
+    return report.ok ? 0 : 1;
+  } catch (error) {
+    process.stderr.write(`${message(error)}\n`);
+    return 2;
+  }
+}
+
+const AUDIT_DOCKERFILE_USAGE = `stellar-toml-lint audit-dockerfile [options]
+
+Audit the runtime stage of a Dockerfile and its .dockerignore against CKV/CIS
+Docker Benchmark hardening rules.
+
+OPTIONS
+      --dockerfile <path>      Dockerfile to audit (default: ./Dockerfile)
+      --dockerignore <path>    .dockerignore to use (default: next to the Dockerfile)
+      --image-size <megabytes> Measured image size, checked against the 100 MB budget
+      --json                   Print the report as JSON
+`;
+
+/** `stellar-toml-lint audit-dockerfile [--dockerfile <path>]` */
+async function auditContainer(args: string[]): Promise<number> {
+  let dockerfilePath = 'Dockerfile';
+  let dockerignorePath: string | undefined;
+  let imageSizeBytes: number | undefined;
+  let json = false;
+
+  for (let i = 0; i < args.length; i++) {
+    const arg = args[i] as string;
+    if (arg === '-h' || arg === '--help') {
+      process.stdout.write(AUDIT_DOCKERFILE_USAGE);
+      return 0;
+    } else if (arg === '--dockerfile') dockerfilePath = requireValue(args, ++i, arg);
+    else if (arg === '--dockerignore') dockerignorePath = requireValue(args, ++i, arg);
+    else if (arg === '--image-size') {
+      const megabytes = Number(requireValue(args, ++i, arg));
+      if (!Number.isFinite(megabytes) || megabytes <= 0) {
+        process.stderr.write('--image-size expects a positive number of megabytes.\n');
+        return 2;
+      }
+      imageSizeBytes = Math.round(megabytes * 1024 * 1024);
+    } else if (arg === '--json') json = true;
+    else {
+      process.stderr.write(`Unknown option ${arg} for audit-dockerfile\n`);
+      return 2;
+    }
+  }
+
+  const resolvedDockerfile = resolve(dockerfilePath);
+  const readOptional = async (candidate: string): Promise<string | undefined> => {
+    try {
+      return await readFile(candidate, 'utf8');
+    } catch {
+      return undefined;
+    }
+  };
+
+  try {
+    const source = await readFile(resolvedDockerfile, 'utf8');
+    const dockerignore =
+      dockerignorePath !== undefined
+        ? await readFile(resolve(dockerignorePath), 'utf8')
+        : await readOptional(resolve(dirname(resolvedDockerfile), '.dockerignore'));
+    const report = auditDockerfile(source, {
+      dockerfilePath,
+      ...(dockerignore !== undefined ? { dockerignore } : {}),
+      ...(imageSizeBytes !== undefined ? { imageSizeBytes } : {}),
+    });
+    process.stdout.write(
+      json ? `${JSON.stringify(report, null, 2)}\n` : renderContainerReport(report),
+    );
+    return report.ok ? 0 : 1;
+  } catch (error) {
+    process.stderr.write(`${message(error)}\n`);
+    return 2;
+  }
+}
+
+/** `stellar-toml-lint --verify-wasm-streaming <url>` */
+async function verifyWasmStreaming(url: string): Promise<number> {
+  try {
+    const result = await new WasmStreamingVerifier().verify(url);
+    process.stdout.write(renderStreamingReport(result));
+    return result.ok ? 0 : 1;
+  } catch (error) {
+    process.stderr.write(`${message(error)}\n`);
+    return 2;
+  }
+}
+
+/** `stellar-toml-lint audit-coop-coep --url <web_app_url>` */
+async function auditCoopCoep(args: string[]): Promise<number> {
+  let url: string | undefined;
+  for (let i = 0; i < args.length; i++) {
+    const arg = args[i] as string;
+    if (arg === '--url') url = requireValue(args, ++i, arg);
+    else {
+      process.stderr.write(`Unknown option ${arg} for audit-coop-coep\n`);
+      return 2;
+    }
+  }
+  if (url === undefined) {
+    process.stderr.write('Usage: stellar-toml-lint audit-coop-coep --url <web_app_url>\n');
+    return 2;
+  }
+
+  try {
+    const report = await new CrossOriginIsolationAuditor().audit(url);
+    process.stdout.write(renderIsolationReport(report));
+    return report.ok ? 0 : 1;
+  } catch (error) {
+    process.stderr.write(`${message(error)}\n`);
+    return 2;
+  }
+}
+
+/** `stellar-toml-lint audit-quorum [--file <path>] [--format text|json]` */
+async function auditQuorumCommand(args: string[]): Promise<number> {
+  let file = 'stellar.toml';
+  let format: 'text' | 'json' = 'text';
+
+  for (let i = 0; i < args.length; i++) {
+    const arg = args[i] as string;
+    if (arg === '--file') file = requireValue(args, ++i, arg);
+    else if (arg === '--format') {
+      const val = requireValue(args, ++i, arg);
+      if (val === 'text' || val === 'json') format = val;
+      else {
+        process.stderr.write('--format expects text or json\n');
+        return 2;
+      }
+    } else if (arg === '--json') format = 'json';
+    else {
+      process.stderr.write(`Unknown option ${arg} for audit-quorum\n`);
+      return 2;
+    }
+  }
+
+  try {
+    const content = await readFile(resolve(file), 'utf8');
+    const auditor = new QuorumSetIntersectionAuditor();
+    const result = auditor.audit(content);
+    if (format === 'json') {
+      process.stdout.write(`${JSON.stringify(result, null, 2)}\n`);
+    } else {
+      process.stdout.write(
+        `Quorum Intersection: ${result.hasQuorumIntersection ? 'PASS' : 'FAIL'}\n`,
+      );
+      process.stdout.write(`Minimal Quorums: ${result.minimalQuorums.length}\n`);
+      process.stdout.write(`Split-Brain Risk: ${result.hasSplitBrainRisk ? 'DETECTED' : 'NONE'}\n`);
+      process.stdout.write(`Fragmentation: ${result.isFragmented ? 'FRAGMENTED' : 'HEALTHY'}\n`);
+      if (result.intersectionNodes.length > 0) {
+        process.stdout.write(`Common Intersection Nodes: ${result.intersectionNodes.join(', ')}\n`);
+      }
+      for (const w of result.warnings) {
+        process.stdout.write(`Warning: ${w}\n`);
+      }
+    }
+    return result.hasQuorumIntersection && !result.hasSplitBrainRisk ? 0 : 1;
+  } catch (error) {
+    process.stderr.write(`${message(error)}\n`);
+    return 2;
+  }
+}
+
+/** `stellar-toml-lint verify-archive-lag [--file <path>] [--horizon <url>] [--live-ledger <num>] [--format text|json]` */
+async function verifyArchiveLagCommand(args: string[]): Promise<number> {
+  let file = 'stellar.toml';
+  let horizonUrl: string | undefined;
+  let liveLedger: number | undefined;
+  let format: 'text' | 'json' = 'text';
+
+  for (let i = 0; i < args.length; i++) {
+    const arg = args[i] as string;
+    if (arg === '--file') file = requireValue(args, ++i, arg);
+    else if (arg === '--horizon') horizonUrl = requireValue(args, ++i, arg);
+    else if (arg === '--live-ledger') liveLedger = Number(requireValue(args, ++i, arg));
+    else if (arg === '--format') {
+      const val = requireValue(args, ++i, arg);
+      if (val === 'text' || val === 'json') format = val;
+      else {
+        process.stderr.write('--format expects text or json\n');
+        return 2;
+      }
+    } else if (arg === '--json') format = 'json';
+    else {
+      process.stderr.write(`Unknown option ${arg} for verify-archive-lag\n`);
+      return 2;
+    }
+  }
+
+  try {
+    const content = await readFile(resolve(file), 'utf8');
+    const verifier = new ArchiveProgressionVerifier({
+      horizonUrl,
+      liveLedger,
+    });
+    const report = await verifier.verify(content);
+    if (format === 'json') {
+      process.stdout.write(`${JSON.stringify(report, null, 2)}\n`);
+    } else {
+      process.stdout.write(`Archive Progression: ${report.ok ? 'HEALTHY' : 'LAGGING'}\n`);
+      if (report.liveLedger !== undefined) {
+        process.stdout.write(`Live Ledger: ${report.liveLedger}\n`);
+      }
+      for (const a of report.archives) {
+        process.stdout.write(
+          `Archive: ${a.archiveUrl} (current: ${a.currentLedger ?? 'unknown'}, checkpoint: ${a.checkpointHeight ?? 'unknown'}, lag: ${a.checkpointLag ?? 0} cp)\n`,
+        );
+      }
+      for (const err of report.errors) {
+        process.stdout.write(`Error: ${err}\n`);
+      }
+    }
+    return report.ok ? 0 : 1;
+  } catch (error) {
+    process.stderr.write(`${message(error)}\n`);
+    return 2;
+  }
+}
+
+/** `stellar-toml-lint score-diversity [--file <path>] [--format text|json]` */
+async function scoreDiversityCommand(args: string[]): Promise<number> {
+  let file = 'stellar.toml';
+  let format: 'text' | 'json' = 'text';
+
+  for (let i = 0; i < args.length; i++) {
+    const arg = args[i] as string;
+    if (arg === '--file') file = requireValue(args, ++i, arg);
+    else if (arg === '--format') {
+      const val = requireValue(args, ++i, arg);
+      if (val === 'text' || val === 'json') format = val;
+      else {
+        process.stderr.write('--format expects text or json\n');
+        return 2;
+      }
+    } else if (arg === '--json') format = 'json';
+    else {
+      process.stderr.write(`Unknown option ${arg} for score-diversity\n`);
+      return 2;
+    }
+  }
+
+  try {
+    const content = await readFile(resolve(file), 'utf8');
+    const scorer = new GeographicDiversityScorer();
+    const report = await scorer.score(content);
+    if (format === 'json') {
+      process.stdout.write(`${JSON.stringify(report, null, 2)}\n`);
+    } else {
+      process.stdout.write(
+        `Validators Resolved: ${report.resolvedValidators}/${report.totalValidators}\n`,
+      );
+      process.stdout.write(
+        `ASN Diversity: Simpson=${report.asnDiversity.simpsonIndex}, Shannon=${report.asnDiversity.shannonEntropy}\n`,
+      );
+      process.stdout.write(
+        `Datacenter Diversity: Simpson=${report.datacenterDiversity.simpsonIndex}, Shannon=${report.datacenterDiversity.shannonEntropy}\n`,
+      );
+      process.stdout.write(
+        `Concentration Risk: ASN=${report.hasAsnConcentrationRisk ? 'HIGH' : 'LOW'}, Datacenter=${report.hasDatacenterConcentrationRisk ? 'HIGH' : 'LOW'}\n`,
+      );
+      for (const w of report.warnings) {
+        process.stdout.write(`Warning: ${w}\n`);
+      }
+    }
+    return !report.hasAsnConcentrationRisk && !report.hasDatacenterConcentrationRisk ? 0 : 1;
+  } catch (error) {
+    process.stderr.write(`${message(error)}\n`);
+    return 2;
+  }
+}
+
+/** `stellar-toml-lint trace-scp --file <xdr-file> [--timeout <ms>] [--format text|json]` */
+async function traceScpCommand(args: string[]): Promise<number> {
+  let file: string | undefined;
+  let timeoutMs: number | undefined;
+  let format: 'text' | 'json' = 'text';
+
+  for (let i = 0; i < args.length; i++) {
+    const arg = args[i] as string;
+    if (arg === '--file') file = requireValue(args, ++i, arg);
+    else if (arg === '--timeout') timeoutMs = Number(requireValue(args, ++i, arg));
+    else if (arg === '--format') {
+      const val = requireValue(args, ++i, arg);
+      if (val === 'text' || val === 'json') format = val;
+      else {
+        process.stderr.write('--format expects text or json\n');
+        return 2;
+      }
+    } else if (arg === '--json') format = 'json';
+    else {
+      process.stderr.write(`Unknown option ${arg} for trace-scp\n`);
+      return 2;
+    }
+  }
+
+  if (file === undefined) {
+    process.stderr.write(
+      'Usage: stellar-toml-lint trace-scp --file <xdr-file> [--timeout <ms>] [--format text|json]\n',
+    );
+    return 2;
+  }
+
+  try {
+    const raw = await readFile(resolve(file));
+    const tracer = new ScpBallotTracer({ stallTimeoutMs: timeoutMs });
+    tracer.record(raw);
+    const traces = tracer.getAllTraces();
+    const stalls = tracer.detectStalls();
+
+    if (format === 'json') {
+      process.stdout.write(`${JSON.stringify({ traces, stalls }, null, 2)}\n`);
+    } else {
+      process.stdout.write(`Slots Traced: ${traces.length}\n`);
+      process.stdout.write(`Consensus Stalls: ${stalls.length}\n`);
+      for (const stall of stalls) {
+        process.stdout.write(`Stall at Slot ${stall.slotIndex}: ${stall.reason}\n`);
+      }
+    }
+    return stalls.length === 0 ? 0 : 1;
+  } catch (error) {
+    process.stderr.write(`${message(error)}\n`);
+    return 2;
+  }
+}
+
+/** `stellar-toml-lint verify-federation-sync --domain <domain>` */
+async function verifyFederationSyncCommand(args: string[]): Promise<number> {
+  let domain: string | undefined;
+  for (let i = 0; i < args.length; i++) {
+    const arg = args[i] as string;
+    if (arg === '--domain') domain = requireValue(args, ++i, arg);
+    else {
+      process.stderr.write(`Unknown option ${arg} for verify-federation-sync\n`);
+      return 2;
+    }
+  }
+  if (domain === undefined) {
+    process.stderr.write('Usage: stellar-toml-lint verify-federation-sync --domain <domain>\n');
+    return 2;
+  }
+
+  try {
+    const url = `https://${domain.replace(/^https?:\/\//, '').replace(/\/+$/, '')}/.well-known/stellar.toml`;
+    const response = await fetch(url);
+    if (!response.ok) {
+      process.stderr.write(`Could not fetch ${url}: HTTP ${response.status}\n`);
+      return 2;
+    }
+    const doc = parseToml(await response.text()) as Record<string, unknown>;
+    const result = await verifyFederationSync(doc);
+    process.stdout.write(renderReverseFederationReport(result.report));
+    return result.report.ok ? 0 : 1;
+  } catch (error) {
+    process.stderr.write(`${message(error)}\n`);
+    return 2;
+  }
+}
+
+/** `stellar-toml-lint verify-sep31-sep12 --domain <domain> [--format text|json] [--timeout <ms>]` */
+async function verifySep31Sep12Command(args: string[]): Promise<number> {
+  let domain: string | undefined;
+  let format: 'text' | 'json' = 'text';
+  let timeoutMs: number | undefined;
+
+  for (let i = 0; i < args.length; i++) {
+    const arg = args[i] as string;
+    if (arg === '--domain') domain = requireValue(args, ++i, arg);
+    else if (arg === '--format') {
+      const value = requireValue(args, ++i, arg);
+      if (value !== 'text' && value !== 'json') {
+        process.stderr.write(`Unknown format "${value}". Expected text or json.\n`);
+        return 2;
+      }
+      format = value;
+    } else if (arg === '--timeout') {
+      const value = Number(requireValue(args, ++i, arg));
+      if (!Number.isInteger(value) || value < 1 || value > 120_000) {
+        process.stderr.write('--timeout expects an integer from 1 to 120000 milliseconds.\n');
+        return 2;
+      }
+      timeoutMs = value;
+    } else {
+      process.stderr.write(`Unknown option ${arg} for verify-sep31-sep12\n`);
+      return 2;
+    }
+  }
+
+  if (domain === undefined) {
+    process.stderr.write(
+      'Usage: stellar-toml-lint verify-sep31-sep12 --domain <domain> [--format text|json] ' +
+        '[--timeout <ms>]\n',
+    );
+    return 2;
+  }
+
+  try {
+    const host = domain.replace(/^https?:\/\//, '').replace(/\/+$/, '');
+    const url = `https://${host}/.well-known/stellar.toml`;
+    const response = await fetch(url);
+    if (!response.ok) {
+      process.stderr.write(`Could not fetch ${url}: HTTP ${response.status}\n`);
+      return 2;
+    }
+    const doc = parseToml(await response.text()) as Record<string, unknown>;
+    const direct = doc.DIRECT_PAYMENT_SERVER;
+    const kyc = doc.KYC_SERVER;
+    if (typeof direct !== 'string' || typeof kyc !== 'string') {
+      process.stderr.write(
+        'stellar.toml must declare both DIRECT_PAYMENT_SERVER (SEP-31) and KYC_SERVER (SEP-12)\n',
+      );
+      return 1;
+    }
+
+    const report = await new Sep31Sep12ConsistencyEngine({
+      ...(timeoutMs === undefined ? {} : { timeoutMs }),
+    }).verify({ directPaymentServer: direct, kycServer: kyc });
+    process.stdout.write(
+      format === 'json' ? `${JSON.stringify(report, null, 2)}\n` : renderSep31Sep12Report(report),
+    );
+    return report.ok ? 0 : 1;
+  } catch (error) {
+    process.stderr.write(`${message(error)}\n`);
+    return 2;
+  }
+}
+
+/** Fetches the well-known document for the audit subcommands. */
+async function fetchStellarTomlDocument(domain: string): Promise<Record<string, unknown>> {
+  const host = new URL(domain.includes('://') ? domain : 'https://' + domain).host;
+  const url = 'https://' + host + '/.well-known/stellar.toml';
+  const response = await fetch(url);
+  if (!response.ok) throw new Error(`Could not fetch ${url}: HTTP ${response.status}`);
+  return parseToml(await response.text()) as Record<string, unknown>;
+}
+
+/** `stellar-toml-lint audit-sep10-isolation --domain <domain> [--network public|testnet]` */
+async function auditSep10IsolationCommand(args: string[]): Promise<number> {
+  let domain: string | undefined;
+  let network: StellarNetwork | undefined;
+  let endpoint: string | undefined;
+  let format = 'text';
+  for (let i = 0; i < args.length; i++) {
+    const arg = args[i] as string;
+    if (arg === '--domain') domain = requireValue(args, ++i, arg);
+    else if (arg === '--network') {
+      const value = requireValue(args, ++i, arg).toLowerCase();
+      if (value !== 'public' && value !== 'testnet') {
+        process.stderr.write('--network expects public or testnet.\n');
+        return 2;
+      }
+      network = value;
+    } else if (arg === '--endpoint') endpoint = requireValue(args, ++i, arg);
+    else if (arg === '--format') format = requireValue(args, ++i, arg);
+    else {
+      process.stderr.write(`Unknown option ${arg} for audit-sep10-isolation\n`);
+      return 2;
+    }
+  }
+  if (domain === undefined || (format !== 'text' && format !== 'json')) {
+    process.stderr.write(
+      'Usage: stellar-toml-lint audit-sep10-isolation --domain <domain> [--network public|testnet] [--format text|json]\n',
+    );
+    return 2;
+  }
+
+  try {
+    const doc = await fetchStellarTomlDocument(domain);
+    const result = await auditSep10NetworkIsolation(doc, domain, fetch, {
+      ...(network === undefined ? {} : { network }),
+      ...(endpoint === undefined ? {} : { webAuthEndpoint: endpoint }),
+    });
+    process.stdout.write(
+      format === 'json'
+        ? `${JSON.stringify({ ...result.report, diagnostics: result.diagnostics }, null, 2)}\n`
+        : renderSep10IsolationReport(result.report),
+    );
+    return result.report.ok ? 0 : 1;
+  } catch (error) {
+    process.stderr.write(`${message(error)}\n`);
+    return 2;
+  }
+}
+
+/** `stellar-toml-lint audit-sep24-security --domain <domain> --sep10-token <jwt>` */
+async function auditSep24SecurityCommand(args: string[]): Promise<number> {
+  let domain: string | undefined;
+  let token: string | undefined;
+  let transferServer: string | undefined;
+  let assetCode: string | undefined;
+  let withdraw = false;
+  let format = 'text';
+  for (let i = 0; i < args.length; i++) {
+    const arg = args[i] as string;
+    if (arg === '--domain') domain = requireValue(args, ++i, arg);
+    else if (arg === '--sep10-token') token = requireValue(args, ++i, arg);
+    else if (arg === '--token') token = requireValue(args, ++i, arg);
+    else if (arg === '--transfer-server') transferServer = requireValue(args, ++i, arg);
+    else if (arg === '--asset-code') assetCode = requireValue(args, ++i, arg);
+    else if (arg === '--withdraw') withdraw = true;
+    else if (arg === '--format') format = requireValue(args, ++i, arg);
+    else {
+      process.stderr.write(`Unknown option ${arg} for audit-sep24-security\n`);
+      return 2;
+    }
+  }
+  if (domain === undefined || (format !== 'text' && format !== 'json')) {
+    process.stderr.write(
+      'Usage: stellar-toml-lint audit-sep24-security --domain <domain> --sep10-token <jwt> [--format text|json]\n',
+    );
+    return 2;
+  }
+
+  try {
+    const doc = await fetchStellarTomlDocument(domain);
+    const result = await auditSep24WebviewSecurity(doc, fetch, {
+      ...(token === undefined ? {} : { token }),
+      ...(transferServer === undefined ? {} : { transferServer }),
+      ...(assetCode === undefined ? {} : { assetCode }),
+      withdraw,
+    });
+    process.stdout.write(
+      format === 'json'
+        ? `${JSON.stringify({ ...result.report, diagnostics: result.diagnostics }, null, 2)}\n`
+        : renderSep24SecurityReport(result.report),
+    );
+    return result.report.ok ? 0 : 1;
+  } catch (error) {
+    process.stderr.write(`${message(error)}\n`);
+    return 2;
+  }
+}
+
+/** `stellar-toml-lint verify-refund --domain <domain> --tx-id <id>` */
+async function verifyRefundCommand(args: string[]): Promise<number> {
+  let domain: string | undefined;
+  let transactionId: string | undefined;
+  let token: string | undefined;
+  let transferServer: string | undefined;
+  let horizon: string | undefined;
+  let format = 'text';
+  for (let i = 0; i < args.length; i++) {
+    const arg = args[i] as string;
+    if (arg === '--domain') domain = requireValue(args, ++i, arg);
+    else if (arg === '--tx-id') transactionId = requireValue(args, ++i, arg);
+    else if (arg === '--sep10-token') token = requireValue(args, ++i, arg);
+    else if (arg === '--token') token = requireValue(args, ++i, arg);
+    else if (arg === '--transfer-server') transferServer = requireValue(args, ++i, arg);
+    else if (arg === '--horizon') horizon = requireValue(args, ++i, arg);
+    else if (arg === '--format') format = requireValue(args, ++i, arg);
+    else {
+      process.stderr.write(`Unknown option ${arg} for verify-refund\n`);
+      return 2;
+    }
+  }
+  if (
+    domain === undefined ||
+    transactionId === undefined ||
+    (format !== 'text' && format !== 'json')
+  ) {
+    process.stderr.write(
+      'Usage: stellar-toml-lint verify-refund --domain <domain> --tx-id <id> --sep10-token <jwt> [--horizon <url>] [--format text|json]\n',
+    );
+    return 2;
+  }
+
+  try {
+    const doc = await fetchStellarTomlDocument(domain);
+    const result = await auditSep24Refunds(doc, fetch, {
+      transactionId,
+      ...(token === undefined ? {} : { token }),
+      ...(transferServer === undefined ? {} : { transferServer }),
+      ...(horizon === undefined ? {} : { horizonUrl: horizon }),
+    });
+    process.stdout.write(
+      format === 'json'
+        ? `${JSON.stringify({ ...result.report, diagnostics: result.diagnostics }, null, 2)}\n`
+        : renderSep24RefundReport(result.report),
+    );
+    return result.report.ok ? 0 : 1;
+  } catch (error) {
+    process.stderr.write(`${message(error)}\n`);
+    return 2;
+  }
+}
+
+/** `stellar-toml-lint verify-delivery-methods --domain <domain>` */
+async function verifyDeliveryMethodsCommand(args: string[]): Promise<number> {
+  let domain: string | undefined;
+  let quoteServer: string | undefined;
+  let token: string | undefined;
+  let sellAsset: string | undefined;
+  let buyAsset: string | undefined;
+  let sellAmount: string | undefined;
+  let checkQuotes = true;
+  let format = 'text';
+  for (let i = 0; i < args.length; i++) {
+    const arg = args[i] as string;
+    if (arg === '--domain') domain = requireValue(args, ++i, arg);
+    else if (arg === '--quote-server') quoteServer = requireValue(args, ++i, arg);
+    else if (arg === '--sep10-token') token = requireValue(args, ++i, arg);
+    else if (arg === '--token') token = requireValue(args, ++i, arg);
+    else if (arg === '--sell-asset') sellAsset = requireValue(args, ++i, arg);
+    else if (arg === '--buy-asset') buyAsset = requireValue(args, ++i, arg);
+    else if (arg === '--sell-amount') sellAmount = requireValue(args, ++i, arg);
+    else if (arg === '--no-quote') checkQuotes = false;
+    else if (arg === '--format') format = requireValue(args, ++i, arg);
+    else {
+      process.stderr.write(`Unknown option ${arg} for verify-delivery-methods\n`);
+      return 2;
+    }
+  }
+  if (domain === undefined || (format !== 'text' && format !== 'json')) {
+    process.stderr.write(
+      'Usage: stellar-toml-lint verify-delivery-methods --domain <domain> [--format text|json]\n',
+    );
+    return 2;
+  }
+
+  try {
+    const doc = await fetchStellarTomlDocument(domain);
+    const result = await verifySep38DeliveryMethods(doc, fetch, {
+      checkQuotes,
+      ...(quoteServer === undefined ? {} : { quoteServer }),
+      ...(token === undefined ? {} : { token }),
+      ...(sellAsset === undefined ? {} : { sellAsset }),
+      ...(buyAsset === undefined ? {} : { buyAsset }),
+      ...(sellAmount === undefined ? {} : { sellAmount }),
+    });
+    process.stdout.write(
+      format === 'json'
+        ? `${JSON.stringify({ ...result.report, diagnostics: result.diagnostics }, null, 2)}\n`
+        : renderSep38DeliveryReport(result.report),
+    );
+    return result.report.ok ? 0 : 1;
+  } catch (error) {
+    process.stderr.write(`${message(error)}\n`);
+    return 2;
+  }
+}
+
+/** `stellar-toml-lint audit-key-separation --domain <domain> [--horizon <url>] [--format text|json]` */
+async function auditKeySeparationCommand(args: string[]): Promise<number> {
+  let domain: string | undefined;
+  let horizon: string | undefined;
+  let format = 'text';
+  for (let i = 0; i < args.length; i++) {
+    const arg = args[i] as string;
+    if (arg === '--domain') domain = requireValue(args, ++i, arg);
+    else if (arg === '--horizon') horizon = requireValue(args, ++i, arg);
+    else if (arg === '--format') format = requireValue(args, ++i, arg);
+    else {
+      process.stderr.write(`Unknown option ${arg} for audit-key-separation\n`);
+      return 2;
+    }
+  }
+  if (domain === undefined || (format !== 'text' && format !== 'json')) {
+    process.stderr.write(
+      'Usage: stellar-toml-lint audit-key-separation --domain <domain> [--horizon <url>] [--format text|json]\n',
+    );
+    return 2;
+  }
+
+  try {
+    const host = domain.replace(/^https?:\/\//, '').replace(/\/+$/, '');
+    const url = `https://${host}/.well-known/stellar.toml`;
+    const response = await fetch(url);
+    if (!response.ok) {
+      process.stderr.write(`Could not fetch ${url}: HTTP ${response.status}\n`);
+      return 2;
+    }
+    const doc = parseToml(await response.text()) as Record<string, unknown>;
+    const result = await auditKeySeparation(doc, fetch, {
+      ...(horizon === undefined ? {} : { horizonUrl: horizon }),
+    });
+    process.stdout.write(
+      format === 'json'
+        ? `${JSON.stringify({ ...result.report, diagnostics: result.diagnostics }, null, 2)}\n`
+        : renderKeySeparationReport(result.report),
+    );
+    return result.report.ok ? 0 : 1;
+  } catch (error) {
+    process.stderr.write(`${message(error)}\n`);
+    return 2;
+  }
+}
+
+function parseQuorumPeers(value: unknown): QuorumPeerConfig[] {
+  const raw = Array.isArray(value)
+    ? value
+    : typeof value === 'object' &&
+        value !== null &&
+        Array.isArray((value as { peers?: unknown }).peers)
+      ? (value as { peers: unknown[] }).peers
+      : undefined;
+  if (raw === undefined) {
+    throw new Error('Quorum file must be a JSON array or an object with a "peers" array');
+  }
+
+  return raw.map((entry, index) => {
+    if (typeof entry !== 'object' || entry === null) {
+      throw new Error(`Quorum entry ${index} must be an object with name and validatorKeys`);
+    }
+    const peer = entry as Record<string, unknown>;
+    const name = typeof peer.name === 'string' ? peer.name : undefined;
+    const keys = Array.isArray(peer.validatorKeys)
+      ? peer.validatorKeys.filter((key): key is string => typeof key === 'string')
+      : undefined;
+    if (name === undefined || keys === undefined) {
+      throw new Error(`Quorum entry ${index} must have a string name and a validatorKeys array`);
+    }
+    const kind = peer.kind === 'anchor' ? 'anchor' : 'peer';
+    return { name, validatorKeys: keys, kind };
+  });
+}
+
+const AUDIT_FLOOD_POLICY_USAGE = `Usage: stellar-toml-lint audit-flood-policy [--host <host>] [options]
+
+Checks transaction flood propagation and mempool eviction policy. Metrics come
+from a stellar-core admin endpoint (--host) or saved files; transaction bursts
+are simulated locally against the node's configured queue, never submitted.
+
+Options:
+  --host <host>             stellar-core admin host; reads /info and /metrics over HTTP
+  --admin-port <port>       Admin HTTP port (default: 11626)
+  --metrics-file <file>     Saved stellar-core /metrics JSON (instead of --host)
+  --info-file <file>        Saved stellar-core /info JSON (instead of --host)
+  --exchanges-file <file>   JSON array of {request, response} base64 StellarMessage XDR
+                            (GET_TX_SET / TX_SET / DONT_HAVE / TRANSACTION frames)
+  --submissions-file <file> Observed submission log to check for fair queueing
+  --profile <spec>          Burst per fee tier, e.g. low=300,medium=150,high=60,priority=15
+                            (default: 150% of queue capacity)
+  --capacity <ops>          Queue capacity in operations (default: maxTxSetSize x 2)
+  --seed <n>                Burst shuffle seed (default: 1)
+  --format text|json        Output format (default: text)
+`;
+
+function parseSubmissionLog(input: unknown): SubmissionEvent[] {
+  if (!Array.isArray(input)) throw new Error('submissions file must be a JSON array');
+  return input.map((raw: unknown, index) => {
+    const entry = raw as Record<string, unknown>;
+    const tx = (entry?.tx ?? {}) as Record<string, unknown>;
+    if (
+      typeof tx.id !== 'string' ||
+      typeof tx.account !== 'string' ||
+      typeof tx.operations !== 'number' ||
+      (typeof tx.fee !== 'string' && typeof tx.fee !== 'number') ||
+      (entry.status !== 'accepted' && entry.status !== 'rejected') ||
+      typeof entry.occupancyOps !== 'number'
+    ) {
+      throw new Error(`submissions[${index}] is not a valid submission event`);
+    }
+    return {
+      tx: {
+        id: tx.id,
+        account: tx.account,
+        operations: tx.operations,
+        fee: BigInt(tx.fee),
+        ...(typeof tx.tier === 'string' ? { tier: tx.tier as 'low' } : {}),
+      },
+      status: entry.status,
+      ...(typeof entry.reason === 'string' ? { reason: entry.reason as 'insufficient-fee' } : {}),
+      evicted: Array.isArray(entry.evicted) ? entry.evicted.map(String) : [],
+      ...(typeof entry.replaced === 'string' ? { replaced: entry.replaced } : {}),
+      ...(Array.isArray(entry.removed) ? { removed: entry.removed.map(String) } : {}),
+      occupancyOps: entry.occupancyOps,
+    };
+  });
+}
+
+async function fetchJson(url: string): Promise<unknown> {
+  const response = await fetch(url, { signal: AbortSignal.timeout(5000) });
+  if (!response.ok) throw new Error(`HTTP ${response.status} from ${url}`);
+  return (await response.json()) as unknown;
+}
+
+/** `stellar-toml-lint audit-flood-policy --host <host>` */
+async function auditFloodPolicyCommand(args: string[]): Promise<number> {
+  let host: string | undefined;
+  let adminPort = 11626;
+  let format = 'text';
+  const files: Record<string, string> = {};
+  const options: {
+    capacityOps?: number;
+    seed?: number;
+    profile?: ReturnType<typeof parseBurstProfile>;
+  } = {};
+  try {
+    for (let i = 0; i < args.length; i++) {
+      const arg = args[i] as string;
+      if (arg === '--host') host = requireValue(args, ++i, arg);
+      else if (arg === '--admin-port') adminPort = Number(requireValue(args, ++i, arg));
+      else if (arg === '--format') format = requireValue(args, ++i, arg);
+      else if (
+        arg === '--metrics-file' ||
+        arg === '--info-file' ||
+        arg === '--exchanges-file' ||
+        arg === '--submissions-file'
+      ) {
+        files[arg] = requireValue(args, ++i, arg);
+      } else if (arg === '--profile')
+        options.profile = parseBurstProfile(requireValue(args, ++i, arg));
+      else if (arg === '--capacity') options.capacityOps = Number(requireValue(args, ++i, arg));
+      else if (arg === '--seed') options.seed = Number(requireValue(args, ++i, arg));
+      else if (arg === '--help' || arg === '-h') {
+        process.stdout.write(AUDIT_FLOOD_POLICY_USAGE);
+        return 0;
+      } else {
+        process.stderr.write(`Unknown option ${arg} for audit-flood-policy\n`);
+        return 2;
+      }
+    }
+  } catch (error) {
+    process.stderr.write(`${message(error)}\n`);
+    return 2;
+  }
+  if (
+    (format !== 'text' && format !== 'json') ||
+    !Number.isInteger(adminPort) ||
+    adminPort < 1 ||
+    adminPort > 65535
+  ) {
+    process.stderr.write(AUDIT_FLOOD_POLICY_USAGE);
+    return 2;
+  }
+
+  try {
+    const readJson = async (flag: string) =>
+      files[flag] === undefined
+        ? undefined
+        : (JSON.parse(await readFile(resolve(files[flag] as string), 'utf8')) as unknown);
+    let metrics = await readJson('--metrics-file');
+    let info = await readJson('--info-file');
+    if (host !== undefined) {
+      const base = `http://${host}:${adminPort}`;
+      for (const [name, assign] of [
+        ['metrics', (value: unknown) => (metrics ??= value)],
+        ['info', (value: unknown) => (info ??= value)],
+      ] as const) {
+        try {
+          assign(await fetchJson(`${base}/${name}`));
+        } catch (error) {
+          process.stderr.write(`Could not read ${base}/${name}: ${message(error)}\n`);
+        }
+      }
+    }
+    const exchanges = (await readJson('--exchanges-file')) as OverlayExchange[] | undefined;
+    if (exchanges !== undefined && !Array.isArray(exchanges)) {
+      throw new Error('exchanges file must be a JSON array of {request, response}');
+    }
+    const submissions = await readJson('--submissions-file');
+    const report = new FloodPropagationVerifier(options).verify({
+      ...(metrics === undefined ? {} : { metrics }),
+      ...(info === undefined ? {} : { info }),
+      ...(exchanges === undefined ? {} : { exchanges }),
+      ...(submissions === undefined ? {} : { observed: parseSubmissionLog(submissions) }),
+    });
+    process.stdout.write(
+      format === 'json'
+        ? `${JSON.stringify(report, (_key, value: unknown) => (typeof value === 'bigint' ? value.toString() : value), 2)}\n`
+        : renderFloodPolicyReport(report),
+    );
+    return report.ok ? 0 : 1;
+  } catch (error) {
+    process.stderr.write(`${message(error)}\n`);
+    return 2;
+  }
+}
+
+/** `stellar-toml-lint audit-validator-rotation --domain <domain> [--format text|json]` */
+async function auditValidatorRotationCommand(args: string[]): Promise<number> {
+  let domain: string | undefined;
+  let format = 'text';
+  let peersPath: string | undefined;
+  let previousSignature: string | undefined;
+  let replacementSignature: string | undefined;
+
+  for (let i = 0; i < args.length; i++) {
+    const arg = args[i] as string;
+    if (arg === '--domain') domain = requireValue(args, ++i, arg);
+    else if (arg === '--format') format = requireValue(args, ++i, arg);
+    else if (arg === '--peers') peersPath = requireValue(args, ++i, arg);
+    else if (arg === '--previous-signature') previousSignature = requireValue(args, ++i, arg);
+    else if (arg === '--replacement-signature') replacementSignature = requireValue(args, ++i, arg);
+    else {
+      process.stderr.write(`Unknown option ${arg} for audit-validator-rotation\n`);
+      return 2;
+    }
+  }
+  if (domain === undefined || (format !== 'text' && format !== 'json')) {
+    process.stderr.write(
+      'Usage: stellar-toml-lint audit-validator-rotation --domain <domain> ' +
+        '[--previous-signature <sig>] [--replacement-signature <sig>] ' +
+        '[--peers <quorum.json>] [--format text|json]\n',
+    );
+    return 2;
+  }
+
+  try {
+    const host = domain.replace(/^https?:\/\//, '').replace(/\/+$/, '');
+    const url = `https://${host}/.well-known/stellar.toml`;
+    const response = await fetch(url);
+    if (!response.ok) {
+      process.stderr.write(`Could not fetch ${url}: HTTP ${response.status}\n`);
+      return 2;
+    }
+    const doc = parseToml(await response.text()) as Record<string, unknown>;
+
+    const peers =
+      peersPath === undefined
+        ? []
+        : parseQuorumPeers(JSON.parse(await readFile(resolve(peersPath), 'utf8')) as unknown);
+    const attestation: KeyRotationAttestation = {};
+    if (previousSignature !== undefined) attestation.previousKeySignature = previousSignature;
+    if (replacementSignature !== undefined) {
+      attestation.replacementKeySignature = replacementSignature;
+    }
+    const declaredValidatorKeys = Array.isArray(doc.VALIDATORS)
+      ? doc.VALIDATORS.flatMap((entry) => {
+          if (typeof entry !== 'object' || entry === null) return [];
+          const key = (entry as Record<string, unknown>).PUBLIC_KEY;
+          return typeof key === 'string' ? [key] : [];
+        })
+      : [];
+
+    const verifier = new ValidatorKeyRotationVerifier({
+      domain: host,
+      attestation,
+      peers,
+      declaredValidatorKeys,
+    });
+    const report = verifier.audit(doc);
+    process.stdout.write(
+      format === 'json' ? `${JSON.stringify(report, null, 2)}\n` : renderKeyRotationReport(report),
+    );
+    return report.ok ? 0 : 1;
+  } catch (error) {
+    process.stderr.write(`${message(error)}\n`);
+    return 2;
+  }
+}
+
+/** `stellar-toml-lint verify-browser-bundle [--dir dist/browser]` */
+async function verifyBrowserBundleCommand(args: string[]): Promise<number> {
+  let dir = 'dist/browser';
+  let maxBytes: number | undefined;
+  for (let i = 0; i < args.length; i++) {
+    const arg = args[i] as string;
+    if (arg === '--dir') dir = requireValue(args, ++i, arg);
+    else if (arg === '--max-bytes') maxBytes = Number(requireValue(args, ++i, arg));
+    else {
+      process.stderr.write(`Unknown option ${arg} for verify-browser-bundle\n`);
+      return 2;
+    }
+  }
+
+  try {
+    const entries = await readdir(resolve(dir), { withFileTypes: true });
+    const files = entries.filter((entry) => entry.isFile() && entry.name.endsWith('.js'));
+    const artifacts = await Promise.all(
+      files.map(async (entry) => ({
+        path: `${dir}/${entry.name}`,
+        source: await readFile(resolve(dir, entry.name), 'utf8'),
+      })),
+    );
+    const verifier = new BrowserBoundaryVerifier({
+      ...(maxBytes !== undefined && Number.isFinite(maxBytes) ? { maxBundleBytes: maxBytes } : {}),
+      requiredFiles: ['index.js'],
+    });
+    const report = verifier.verify(artifacts);
+    process.stdout.write(renderBrowserBoundaryReport(report));
+    return report.ok ? 0 : 1;
+  } catch (error) {
+    process.stderr.write(`${message(error)}\n`);
+    return 2;
+  }
+}
+
+/** `stellar-toml-lint audit-wormhole-vaa --vaa <hex|base64> [--guardian-set <file>] [--format text|json]` */
+async function auditWormholeVaaCommand(args: string[]): Promise<number> {
+  let vaa: string | undefined;
+  let setFile: string | undefined;
+  let format = 'text';
+  for (let i = 0; i < args.length; i++) {
+    const arg = args[i] as string;
+    if (arg === '--vaa') vaa = requireValue(args, ++i, arg);
+    else if (arg === '--guardian-set') setFile = requireValue(args, ++i, arg);
+    else if (arg === '--format') format = requireValue(args, ++i, arg);
+    else {
+      process.stderr.write(`Unknown option ${arg} for audit-wormhole-vaa\n`);
+      return 2;
+    }
+  }
+  if (vaa === undefined || (format !== 'text' && format !== 'json')) {
+    process.stderr.write(
+      'Usage: stellar-toml-lint audit-wormhole-vaa --vaa <hex|base64> ' +
+        '[--guardian-set <file.json>] [--format text|json]\n',
+    );
+    return 2;
+  }
+  let guardianSet;
+  if (setFile !== undefined) {
+    try {
+      guardianSet = parseGuardianSet(JSON.parse(await readFile(resolve(setFile), 'utf8')));
+    } catch (error) {
+      process.stderr.write(`${message(error)}\n`);
+      return 2;
+    }
+    if (guardianSet === undefined) {
+      process.stderr.write('Guardian set must be { "index": n, "keys": ["0x..."] }\n');
+      return 2;
+    }
+  }
+  const result = new WormholeVaaAuditor(guardianSet ? { guardianSet } : {}).audit(vaa);
+  if (format === 'json') {
+    const replacer = (_key: string, value: unknown): unknown =>
+      typeof value === 'bigint'
+        ? value.toString()
+        : value instanceof Uint8Array
+          ? `0x${Buffer.from(value).toString('hex')}`
+          : value;
+    process.stdout.write(`${JSON.stringify(result, replacer, 2)}\n`);
+  } else {
+    process.stdout.write(renderVaaReport(result));
+    for (const d of result.diagnostics) {
+      process.stdout.write(`${d.severity}: ${d.message} [${d.rule}]\n`);
+    }
+  }
+  return result.diagnostics.some((d) => d.severity === 'error') ? 1 : 0;
+}
+
+/**
+ * `--sort-keys` rewrites files into canonical key order; `--dry-run` prints the
+ * diff and leaves the tree alone. Both go through this one pass so a preview can
+ * never disagree with what the write would have done.
+ */
+async function sortKeysCommand(cli: Cli, color: boolean): Promise<number> {
+  if (cli.domain !== undefined) {
+    process.stderr.write(
+      '--sort-keys rewrites files on disk, so it cannot be combined with --domain.\n\nRun with --help for usage.\n',
+    );
+    return 2;
+  }
+
+  let wouldChange = 0;
+  let unparseable = 0;
+
+  try {
+    const paths = await expandInputs(cli.paths.length > 0 ? cli.paths : [DEFAULT_PATH]);
+    for (const path of paths) {
+      const name = path === '-' ? 'stdin' : path;
+      const source = path === '-' ? await readStdin() : await readFile(resolve(path), 'utf8');
+      const sorted = sortCanonical(source);
+      for (const warning of sorted.warnings) process.stderr.write(`${name}: ${warning}\n`);
+      if (!sorted.parsed) unparseable++;
+      if (!sorted.changed) continue;
+
+      wouldChange++;
+      // A dry run only ever shows the diff; stdin has no file to write back to,
+      // so there the sorted text is the output.
+      if (cli.dryRun) {
+        process.stdout.write(formatUnifiedDiff(name, source, sorted.output, { color }));
+      } else if (path === '-') {
+        process.stdout.write(sorted.output);
+      } else {
+        await writeFile(resolve(path), sorted.output);
+        process.stdout.write(`${name}: sorted\n`);
+      }
+    }
+  } catch (error) {
+    process.stderr.write(`${message(error)}\n`);
+    return 2;
+  }
+
+  // Only a dry run fails on a change — that is what makes it usable as a CI
+  // ordering gate. In apply mode the sort *is* the success, so a file that
+  // could not be parsed is the only non-zero exit.
+  if (cli.dryRun) {
+    if (wouldChange === 0 && unparseable === 0 && !cli.quiet) {
+      process.stdout.write('All files are in canonical key order.\n');
+    }
+    return wouldChange > 0 || unparseable > 0 ? 1 : 0;
+  }
+  return unparseable > 0 ? 1 : 0;
+}
+
+/** `stellar-toml-lint refactor <file> [options]` */
+async function refactorCommand(args: string[]): Promise<number> {
+  let file: string | undefined;
+  let split = false;
+  let write = false;
+  let json = false;
+  let maxBytes: number | undefined;
+  let outDir: string | undefined;
+
+  for (let i = 0; i < args.length; i++) {
+    const arg = args[i] as string;
+    if (arg === '--deduplicate-assets') continue;
+    else if (arg === '--split') split = true;
+    else if (arg === '--write') write = true;
+    else if (arg === '--json') json = true;
+    else if (arg === '--max-bytes') {
+      const value = Number(requireValue(args, ++i, arg));
+      if (!Number.isInteger(value) || value <= 0) {
+        process.stderr.write('--max-bytes expects a positive integer.\n');
+        return 2;
+      }
+      maxBytes = value;
+    } else if (arg === '--out-dir') outDir = requireValue(args, ++i, arg);
+    else if (!arg.startsWith('-')) file = arg;
+    else {
+      process.stderr.write(`Unknown option ${arg} for refactor\n`);
+      return 2;
+    }
+  }
+
+  if (file === undefined) {
+    process.stderr.write(
+      'Usage: stellar-toml-lint refactor <file> [--deduplicate-assets] [--split] ' +
+        '[--max-bytes <n>] [--out-dir <dir>] [--write] [--json]\n',
+    );
+    return 2;
+  }
+
+  try {
+    const source = await readFile(resolve(file), 'utf8');
+    const engine = new StructuralRefactoringEngine(source);
+
+    if (split) {
+      const result = engine.split({
+        ...(maxBytes === undefined ? {} : { maxBytes }),
+        ...(outDir === undefined ? {} : { baseName: basename(file, '.toml') }),
+      });
+      if (outDir !== undefined) {
+        await mkdir(resolve(outDir), { recursive: true });
+        for (const partial of result.files) {
+          await writeFile(resolve(outDir, partial.name), partial.source, 'utf8');
+        }
+      }
+      process.stdout.write(
+        json
+          ? `${JSON.stringify(result, null, 2)}\n`
+          : `${result.files.map((partial) => partial.name).join('\n')}\n` +
+              `Validation: ${result.validation.ok ? 'passed' : `FAILED: ${result.validation.errors.join('; ')}`}\n`,
+      );
+      return result.validation.ok ? 0 : 1;
+    }
+
+    const result = engine.deduplicateAssets();
+    process.stderr.write(renderRefactorSummary(result));
+    process.stdout.write(json ? `${JSON.stringify(result, null, 2)}\n` : result.diff);
+    if (write && result.validation.ok) await writeFile(resolve(file), result.source, 'utf8');
+    return result.validation.ok ? 0 : 1;
+  } catch (error) {
+    process.stderr.write(`${message(error)}\n`);
+    return 2;
+  }
+}
+
+/**
+ * `stellar-toml-lint diff <source> <target> [--json]`
+ *
+ * Compares two documents by value rather than by line, which is what makes it
+ * usable as a deployment review gate: `git diff` of a restaged `stellar.toml` is
+ * mostly the canonical sort having done its job.
+ *
+ * The exit code follows the severity mapping the linter already uses — findings
+ * that would break a client are errors, everything else is information. So an
+ * identical pair and a harmless edit both exit 0, and a run exits 1 only when
+ * something a client is already relying on went away. A side that does not parse
+ * exits 2, because the comparison could not be made at all.
+ */
+async function diffCommand(args: string[]): Promise<number> {
+  const inputs: string[] = [];
+  let json = false;
+
+  for (const arg of args) {
+    if (arg === '--json') json = true;
+    else if (arg.startsWith('-') && arg !== '-') {
+      process.stderr.write(`Unknown option ${arg} for diff\n`);
+      return 2;
+    } else inputs.push(arg);
+  }
+
+  const usage = 'Usage: stellar-toml-lint diff <source> <target> [--json]\n';
+  if (inputs.length !== 2) {
+    process.stderr.write(usage);
+    return 2;
+  }
+  const [source = '-', target = '-'] = inputs;
+  if (source === '-' && target === '-') {
+    process.stderr.write('Only one side of a diff can come from stdin.\n');
+    return 2;
+  }
+
+  try {
+    const report = await new SemanticTomlDiffer().diffInputs(source, target);
+    process.stdout.write(
+      json ? renderSemanticDiffJson(report) : renderSemanticDiff(report, shouldUseColor()),
+    );
+    if (!report.source.parsed || !report.target.parsed) return 2;
+    return report.breaking > 0 ? 1 : 0;
+  } catch (error) {
+    process.stderr.write(`${message(error)}\n`);
+    return 2;
+  }
+}
+
+async function formatCommand(argv: string[]): Promise<number> {
+  let file: string | undefined;
+  let write = false;
+  for (let i = 0; i < argv.length; i++) {
+    const arg = argv[i]!;
+    if (arg === '--file' || arg === '-f') {
+      file = argv[++i];
+    } else if (arg === '--write' || arg === '-w') {
+      write = true;
+    } else if (!arg.startsWith('-')) {
+      file = arg;
+    }
+  }
+  if (!file) {
+    process.stderr.write('Usage: stellar-toml-lint format --file <stellar.toml> [--write]\n');
+    return 2;
+  }
+  try {
+    const formatter = new LosslessCstFormatter();
+    const result = await formatter.formatFile(file, write);
+    if (!write) {
+      process.stdout.write(result.formatted);
+    } else if (result.changed) {
+      process.stdout.write(`Formatted ${file}\n`);
+    } else {
+      process.stdout.write(`${file} is already formatted\n`);
+    }
+    return 0;
+  } catch (err) {
+    process.stderr.write(`Formatting error: ${err instanceof Error ? err.message : String(err)}\n`);
+    return 2;
+  }
+}
+
+/**
+ * `stellar-toml-lint detect-drift --domain <domain> [--git-path <path>]`
+ *
+ * Exit codes are the CI contract: 0 in sync, 1 drift, 2 when the check could
+ * not run (timeout, HTTP error, missing file, invalid TOML, bad arguments).
+ */
+async function detectDriftCommand(args: string[]): Promise<number> {
+  let domain: string | undefined;
+  let url: string | undefined;
+  let gitPath: string | undefined;
+  let ref: string | undefined;
+  let format = 'text';
+  let timeoutMs: number | undefined;
+  let maxHistory: number | undefined;
+  let color: boolean | undefined;
+  const usage =
+    'Usage: stellar-toml-lint detect-drift --domain <domain> [--git-path <path>] [--ref <ref>] ' +
+    '[--format text|json|diff] [--timeout <ms>] [--url <live-url>] [--max-history <n>]\n';
+  const positive = (flag: string, raw: string): number => {
+    const value = Number(raw);
+    if (!Number.isInteger(value) || value <= 0)
+      throw new Error(`${flag} expects a positive integer.`);
+    return value;
+  };
+
+  try {
+    for (let i = 0; i < args.length; i++) {
+      const arg = args[i] as string;
+      if (arg === '--domain') domain = requireValue(args, ++i, arg);
+      else if (arg === '--url') url = requireValue(args, ++i, arg);
+      else if (arg === '--git-path') gitPath = requireValue(args, ++i, arg);
+      else if (arg === '--ref') ref = requireValue(args, ++i, arg);
+      else if (arg === '--format') format = requireValue(args, ++i, arg);
+      else if (arg === '--timeout') timeoutMs = positive(arg, requireValue(args, ++i, arg));
+      else if (arg === '--max-history') maxHistory = positive(arg, requireValue(args, ++i, arg));
+      else if (arg === '--color') color = true;
+      else if (arg === '--no-color') color = false;
+      else throw new Error(`Unknown option ${arg} for detect-drift`);
+    }
+    if (!['text', 'json', 'diff'].includes(format)) {
+      throw new Error('--format expects text, json or diff.');
+    }
+  } catch (error) {
+    process.stderr.write(`${message(error)}\n${usage}`);
+    return 2;
+  }
+  if (domain === undefined && url === undefined) {
+    process.stderr.write(usage);
+    return 2;
+  }
+
+  const useColor = color ?? shouldUseColor();
+  let liveUrl: string | undefined = url;
+  try {
+    liveUrl ??= liveUrlForDomain(domain!);
+    const report = await new GitOpsDriftDetector({
+      ...(domain !== undefined ? { domain } : {}),
+      url: liveUrl,
+      ...(gitPath !== undefined ? { gitPath } : {}),
+      ...(ref !== undefined ? { ref } : {}),
+      ...(timeoutMs !== undefined ? { timeoutMs } : {}),
+      ...(maxHistory !== undefined ? { maxHistory } : {}),
+    }).detect();
+    if (format === 'json') process.stdout.write(renderDriftJson(report));
+    else if (format === 'diff')
+      process.stdout.write(renderDriftLineDiff(report, { color: useColor }));
+    else process.stdout.write(renderDriftText(report, { color: useColor }));
+    return report.inSync ? 0 : 1;
+  } catch (error) {
+    if (format === 'json') {
+      process.stdout.write(
+        renderDriftErrorJson(error instanceof Error ? error : new Error(String(error)), liveUrl),
+      );
+    }
+    const prefix = error instanceof DriftDetectionError ? `${error.code}: ` : '';
+    process.stderr.write(`${prefix}${message(error)}\n`);
+    return 2;
+  }
+}
+
+const SOROBAN_TTL_USAGE = `stellar-toml-lint soroban-ttl --domain <domain> [options]
+
+USAGE
+  stellar-toml-lint soroban-ttl --domain <domain>
+  stellar-toml-lint soroban-ttl --file <stellar.toml>
+
+OPTIONS
+  -d, --domain <domain>              Fetch https://<domain>/.well-known/stellar.toml
+  -f, --file <path>                  Audit a local stellar.toml instead
+      --rpc-url <url>                Soroban RPC endpoint (default: from NETWORK_PASSPHRASE)
+      --min-buffer-ledgers <n>       Renewal horizon (default: 518400, ~30 days)
+      --critical-buffer-ledgers <n>  Critical horizon (default: 86400, ~5 days)
+      --format text|json             Output format (default: text)
+      --key <base64-ledger-key>      Extra persistent ledger key to inspect (repeatable)
+
+Exits 0 when every entry is healthy, 1 when any entry is expiring, critical, or
+archived, and 2 when the file, the network, or the arguments cannot be read.
+`;
+
+/**
+ * `stellar-toml-lint soroban-ttl --domain <domain> [--min-buffer-ledgers <n>]`
+ *
+ * Reads the contracts the file declares, looks each one's storage entries up
+ * through Soroban RPC, and reports how far each is from archival. The exit code
+ * is the CI contract: 0 healthy, 1 findings, 2 could not run.
+ */
+async function sorobanTtlCommand(args: string[]): Promise<number> {
+  let domain: string | undefined;
+  let file: string | undefined;
+  let rpcUrl: string | undefined;
+  let format = 'text';
+  let minBufferLedgers: number | undefined;
+  let criticalBufferLedgers: number | undefined;
+  const extraKeys: string[] = [];
+
+  const positive = (flag: string, raw: string): number => {
+    const value = Number(raw);
+    if (!Number.isInteger(value) || value <= 0) {
+      throw new Error(`${flag} expects a positive integer.`);
+    }
+    return value;
+  };
+
+  try {
+    for (let i = 0; i < args.length; i++) {
+      const arg = args[i] as string;
+      if (arg === '-h' || arg === '--help') {
+        process.stdout.write(SOROBAN_TTL_USAGE);
+        return 0;
+      } else if (arg === '-d' || arg === '--domain') domain = requireValue(args, ++i, arg);
+      else if (arg === '-f' || arg === '--file') file = requireValue(args, ++i, arg);
+      else if (arg === '--rpc-url') rpcUrl = requireValue(args, ++i, arg);
+      else if (arg === '--format') format = requireValue(args, ++i, arg);
+      else if (arg === '--min-buffer-ledgers')
+        minBufferLedgers = positive(arg, requireValue(args, ++i, arg));
+      else if (arg === '--critical-buffer-ledgers')
+        criticalBufferLedgers = positive(arg, requireValue(args, ++i, arg));
+      else if (arg === '--key') extraKeys.push(requireValue(args, ++i, arg));
+      else throw new Error(`Unknown option ${arg} for soroban-ttl`);
+    }
+    if (format !== 'text' && format !== 'json') {
+      throw new Error('--format expects text or json.');
+    }
+    if (domain === undefined && file === undefined) {
+      throw new Error('soroban-ttl needs --domain or --file.');
+    }
+  } catch (error) {
+    process.stderr.write(`${message(error)}\n${SOROBAN_TTL_USAGE}`);
+    return 2;
+  }
+
+  try {
+    const source =
+      file !== undefined
+        ? await readFile(file, 'utf8')
+        : await (async () => {
+            const host = domain!.replace(/^https?:\/\//, '').replace(/\/.*$/, '');
+            const response = await fetch(`https://${host}/.well-known/stellar.toml`);
+            if (!response.ok) {
+              throw new Error(
+                `Could not fetch https://${host}/.well-known/stellar.toml: HTTP ${response.status}`,
+              );
+            }
+            return response.text();
+          })();
+
+    const doc = parseToml(source) as Record<string, unknown>;
+    const targets = contractTargetsOf(doc);
+    if (targets.length === 0) {
+      process.stdout.write('No Soroban contracts found in the file.\n');
+      return 0;
+    }
+
+    const passphrase =
+      typeof doc.NETWORK_PASSPHRASE === 'string' ? doc.NETWORK_PASSPHRASE : undefined;
+    const endpoint = rpcUrl ?? rpcUrlFor(passphrase);
+    if (endpoint === undefined) {
+      throw new Error('No Soroban RPC endpoint: set NETWORK_PASSPHRASE or pass --rpc-url.');
+    }
+
+    const options = {
+      ...(minBufferLedgers !== undefined ? { minBufferLedgers } : {}),
+      ...(criticalBufferLedgers !== undefined ? { criticalBufferLedgers } : {}),
+      ...(extraKeys.length > 0
+        ? { storageKeys: extraKeys.map((key) => ({ key, required: true as const })) }
+        : {}),
+    };
+    const reports = await new SorobanTtlAuditor(options).auditAll(
+      targets.map((target) => target.id),
+      endpoint,
+    );
+    const thresholds = ttlThresholdsOf(options);
+
+    if (format === 'json') {
+      process.stdout.write(
+        `${JSON.stringify({ network: passphrase ?? null, rpcUrl: endpoint, reports }, null, 2)}\n`,
+      );
+    } else {
+      let out = '';
+      for (const report of reports) {
+        out += `Contract ${report.contractId} at ledger ${report.latestLedger}\n`;
+        for (const entry of report.entries) {
+          const remaining =
+            entry.remainingLedgers === undefined
+              ? 'archived'
+              : `${entry.remainingLedgers} ledgers (~${ledgersToDays(entry.remainingLedgers)} days)`;
+          out += `  ${entry.kind.padEnd(10)} ${entry.health.padEnd(8)} ${remaining}\n`;
+        }
+        if (report.extension !== undefined) {
+          out +=
+            `  extend ${report.extension.entries} entries to ledger ${report.extension.extendToLedger}: ` +
+            `${report.extension.cpuInstructions} CPU instructions, ` +
+            `${report.extension.readBytes} read bytes, ${report.extension.writeBytes} write bytes, ` +
+            `fee bid ${report.extension.feeBidStroops} stroops\n`;
+        }
+        out += '\n';
+      }
+      if (thresholds.minBufferLedgers > thresholds.criticalBufferLedgers) {
+        out += `Renewal buffer ${thresholds.minBufferLedgers} ledgers, critical buffer ${thresholds.criticalBufferLedgers} ledgers\n`;
+      }
+      process.stdout.write(out);
+    }
+
+    return reports.some((report) => report.diagnostics.length > 0) ? 1 : 0;
+  } catch (error) {
+    process.stderr.write(`${message(error)}\n`);
+    return 2;
+  }
+}
+
+/** Run the Vault secret engine verifier; returns 1 to halt, undefined to continue. */
+async function auditVaultSecretsOrHalt(path: string, source: string): Promise<number | undefined> {
+  const result = await new VaultSecretEngineVerifier().verifyFile(path, source);
+  if (result.passed) return undefined;
+  process.stderr.write(`${result.summary}\n`);
+  return 1;
+}
+
+const MIGRATE_USAGE = `stellar-toml-lint migrate [file...] [options]
+
+Rewrite deprecated SEP-1 fields into the form the spec uses today, in place.
+
+USAGE
+  stellar-toml-lint migrate                  Migrate ./stellar.toml
+  stellar-toml-lint migrate "cfg/*.toml"     Migrate a glob (quote it)
+  stellar-toml-lint migrate --dry-run        Show the diff, change nothing
+  cat stellar.toml | stellar-toml-lint migrate -
+                                             Migrate stdin to stdout
+
+OPTIONS
+  -h, --help             Show this help
+      --dry-run          Print a unified diff instead of writing, and exit 1
+                         when a file still needs migrating
+      --json             Report the plan as JSON
+      --skip-rule <id>   Leave one migration undone (repeatable)
+      --domain <domain>  Validate the result as if it were served from this
+                         domain. Nothing is fetched — the files on disk are
+                         what gets migrated.
+
+MIGRATIONS
+${migrationList()}
+`;
+
+/**
+ * The migrations on offer, read from the registry.
+ *
+ * The list is generated rather than written out so `--help` cannot advertise a
+ * rule that was renamed, or hide one that was added.
+ */
+function migrationList(): string {
+  return MIGRATION_RULES.map((rule) => `  ${rule.id}\n    ${rule.reason}`).join('\n');
+}
+
+/**
+ * `migrate` rewrites files through the migration codemod.
+ *
+ * The rewrite is refused, per file, whenever the result would be worse than the
+ * input; the exit code says so instead of leaving a half-migrated tree behind a
+ * green run. As with `--sort-keys`, `--dry-run` runs the identical pass so a
+ * preview cannot disagree with what the write would have done.
+ */
+async function migrateCommand(argv: string[], color: boolean): Promise<number> {
+  const paths: string[] = [];
+  const skipRules: string[] = [];
+  let dryRun = false;
+  let json = false;
+  let domain: string | undefined;
+
+  for (let i = 0; i < argv.length; i++) {
+    const arg = argv[i] as string;
+    switch (arg) {
+      case '-h':
+      case '--help':
+        process.stdout.write(MIGRATE_USAGE);
+        return 0;
+      case '--dry-run':
+        dryRun = true;
+        break;
+      case '--json':
+        json = true;
+        break;
+      case '--skip-rule': {
+        const value = argv[++i];
+        if (value === undefined) {
+          process.stderr.write(`--skip-rule needs a rule id.\n\n${MIGRATE_USAGE}`);
+          return 2;
+        }
+        skipRules.push(value);
+        break;
+      }
+      case '--domain': {
+        const value = argv[++i];
+        if (value === undefined) {
+          process.stderr.write(`--domain needs a value.\n\n${MIGRATE_USAGE}`);
+          return 2;
+        }
+        domain = value;
+        break;
+      }
+      default:
+        // `-` is stdin, not an option, and the usage block promises it.
+        if (arg.startsWith('--')) {
+          process.stderr.write(`Unknown option "${arg}".\n\n${MIGRATE_USAGE}`);
+          return 2;
+        }
+        paths.push(arg);
+    }
+  }
+
+  const known = new Set(MIGRATION_RULES.map((rule) => rule.id));
+  const unknown = skipRules.filter((id) => !known.has(id));
+  if (unknown.length > 0) {
+    process.stderr.write(
+      `Unknown migration rule${unknown.length > 1 ? 's' : ''}: ${unknown.join(', ')}.\n\n${MIGRATE_USAGE}`,
+    );
+    return 2;
+  }
+
+  const codemod = new SchemaMigrationCodemod();
+  const options: MigrationOptions = {
+    ...(skipRules.length > 0 ? { skipRules } : {}),
+    ...(domain === undefined ? {} : { domain }),
+  };
+
+  const files: {
+    name: string;
+    parsed: boolean;
+    changed: boolean;
+    steps: { rule: string; path: string; action: string; description: string }[];
+    notes: string[];
+    refusal?: string;
+  }[] = [];
+  let pending = 0;
+  let refused = 0;
+  let unparseable = 0;
+
+  try {
+    const inputs = await expandInputs(paths.length > 0 ? paths : [DEFAULT_PATH]);
+    for (const path of inputs) {
+      const name = path === '-' ? 'stdin' : path;
+      const source = path === '-' ? await readStdin() : await readFile(resolve(path), 'utf8');
+      const result = codemod.run(source, options);
+      const report = {
+        name,
+        parsed: result.parsed,
+        changed: result.changed,
+        steps: result.steps.map((step) => ({
+          rule: step.rule,
+          path: step.path,
+          action: step.action,
+          description: step.description,
+        })),
+        notes: result.notes,
+        ...(result.refusal === undefined ? {} : { refusal: result.refusal }),
+      };
+      files.push(report);
+
+      if (!result.parsed) {
+        unparseable++;
+        continue;
+      }
+      // A plan that was thrown away is the one outcome a caller must not miss:
+      // the file still holds the deprecated field.
+      if (!result.validated) refused++;
+      if (!result.changed) continue;
+      pending++;
+
+      if (json) continue;
+      if (dryRun) {
+        process.stdout.write(formatUnifiedDiff(name, source, result.output, { color }));
+      } else if (path === '-') {
+        process.stdout.write(result.output);
+      } else {
+        await writeFile(resolve(path), result.output);
+      }
+      for (const step of result.steps) process.stdout.write(`${name}: ${step.description}\n`);
+      if (!dryRun && path !== '-') process.stdout.write(`${name}: migrated\n`);
+    }
+  } catch (error) {
+    process.stderr.write(`${message(error)}\n`);
+    return 2;
+  }
+
+  if (json) {
+    process.stdout.write(`${JSON.stringify({ files, pending, refused, unparseable }, null, 2)}\n`);
+  } else {
+    for (const file of files) {
+      for (const note of file.notes) process.stderr.write(`${file.name}: ${note}\n`);
+      if (file.refusal !== undefined) process.stderr.write(`${file.name}: ${file.refusal}\n`);
+    }
+    if (pending === 0 && refused === 0 && unparseable === 0) {
+      process.stdout.write('No deprecated fields to migrate.\n');
+    }
+  }
+
+  // Only a dry run fails on work still to do — that is what makes it usable as
+  // a CI gate. In apply mode the migration *is* the success; a file the codemod
+  // refused to rewrite, or could not read at all, is the non-zero exit.
+  if (refused > 0 || unparseable > 0) return 1;
+  return dryRun && pending > 0 ? 1 : 0;
+}
+
+/**
+ * `--detect-orphans` reports keys and table headers that configure nothing;
+ * `--prune-orphaned` applies the findings that are safe to apply.
+ *
+ * Both read the same scan, so what the preview says is exactly what the rewrite
+ * would do — and a finding `migrate` owns is reported as a move, never deleted.
+ */
+async function orphanCommand(cli: Cli, color: boolean): Promise<number> {
+  if (cli.domain !== undefined) {
+    process.stderr.write(
+      '--detect-orphans and --prune-orphaned read files on disk, so they cannot be combined with --domain.\n\nRun with --help for usage.\n',
+    );
+    return 2;
+  }
+
+  const prune = cli.pruneOrphaned === true;
+  let findings = 0;
+  let unparseable = 0;
+
+  try {
+    const paths = await expandInputs(cli.paths.length > 0 ? cli.paths : [DEFAULT_PATH]);
+    for (const path of paths) {
+      const name = path === '-' ? 'stdin' : path;
+      const source = path === '-' ? await readStdin() : await readFile(resolve(path), 'utf8');
+      const allowKeys = await allowKeysFor(cli, path);
+      const options: OrphanScanOptions = allowKeys.length > 0 ? { allowKeys } : {};
+      const scan = new OrphanedKeyScanner().scan(source, options);
+      findings += scan.findings.length;
+      if (!scan.parsed) unparseable++;
+      if (scan.allowed > 0) {
+        process.stderr.write(`${name}: ${scan.allowed} key(s) matched the allow-list\n`);
+      }
+
+      if (!prune) {
+        const result = finalize(
+          scan.findings.map(orphanDiagnostic),
+          { strict: cli.strict },
+          undefined,
+        );
+        process.stdout.write(render(result, name, cli, color, source));
+        continue;
+      }
+
+      const result = pruneOrphans(source, options);
+      for (const warning of result.warnings) process.stderr.write(`${name}: ${warning}\n`);
+
+      if (cli.dryRun) {
+        process.stdout.write(formatUnifiedDiff(name, source, result.output, { color }));
+      } else if (path === '-') {
+        process.stdout.write(result.output);
+      } else if (result.changed) {
+        await writeFile(resolve(path), result.output);
+      }
+      for (const action of result.actions) {
+        process.stdout.write(`${name}: ${describeAction(action)}\n`);
+      }
+    }
+  } catch (error) {
+    process.stderr.write(`${message(error)}\n`);
+    return 2;
+  }
+
+  // No summary line of its own: the text reporter already answers "nothing
+  // found", and prose appended after a machine format would break the parser
+  // reading it.
+
+  // Detecting and dry-running are gates: a finding is the failure the caller is
+  // asking about. Applying is not — the file has been fixed, so only a file that
+  // could not be read is a non-zero exit.
+  if (cli.dryRun || !prune) return findings > 0 || unparseable > 0 ? 1 : 0;
+  return unparseable > 0 ? 1 : 0;
+}
+
+/**
+ * An orphan as a diagnostic, so `--detect-orphans` answers in whatever format
+ * `--format` asks for instead of inventing a second report shape.
+ *
+ * The rule id is deliberately not in the rule registry: a key that configures
+ * nothing is not a SEP-1 violation, so it is a warning and only `--strict`, or
+ * the exit code above, turns it into a failure.
+ */
+function orphanDiagnostic(finding: OrphanFinding): Diagnostic {
+  return {
+    rule: `general/${finding.kind}`,
+    severity: 'warning',
+    category: 'general',
+    message: finding.message,
+    path: finding.path,
+    position: { line: finding.line, column: finding.column },
+  };
+}
+
+/** What a prune did, in the words a reviewer reads in `--dry-run`. */
+function describeAction(action: PruneAction): string {
+  const where = action.section === '' ? action.written : `${action.section}.${action.written}`;
+  if (action.kind === 'removed') return `removed ${where} (no SEP defines it)`;
+  return `renamed ${where} to ${action.suggestion}`;
+}
+
+/**
+ * Names the orphan scan is told to accept: `--allow-key`, plus the project's
+ * `knownKeys` from the config file nearest the file being scanned.
+ *
+ * A vendor section belongs to the team that owns the repo, so it is blessed
+ * once in the config; a one-off run overrides that with flags, which join on
+ * top rather than replace it.
+ */
+async function allowKeysFor(cli: Cli, path: string): Promise<string[]> {
+  const config = await loadConfig(path === '-' ? process.cwd() : dirname(resolve(path)));
+  return [...(config.knownKeys ?? []), ...(cli.allowKeys ?? [])];
+}
+
+/**
+ * `init-ci`: writes a GitHub Actions workflow validating one stellar.toml per
+ * environment across a Node.js matrix. Exit codes: 0 written, 1 the target
+ * exists (without --force), 2 bad usage.
+ */
+async function initCiCommand(args: string[]): Promise<number> {
+  const files: NonNullable<CiMatrixWorkflowOptions['files']> = {};
+  const options: CiMatrixWorkflowOptions = { toolVersion: VERSION, files };
+  let toStdout = false;
+  let force = false;
+
+  try {
+    for (let i = 0; i < args.length; i++) {
+      const arg = args[i] as string;
+      switch (arg) {
+        case '-h':
+        case '--help':
+          process.stdout.write(USAGE);
+          return 0;
+        case '--matrix':
+          options.environments = parseCiMatrix(requireValue(args, ++i, arg));
+          break;
+        case '--node':
+          options.nodeVersions = requireValue(args, ++i, arg)
+            .split(',')
+            .map((v) => v.trim())
+            .filter((v) => v !== '');
+          break;
+        case '--file-pattern':
+          options.filePattern = requireValue(args, ++i, arg);
+          break;
+        case '--file': {
+          const value = requireValue(args, ++i, arg);
+          const eq = value.indexOf('=');
+          const env = eq > 0 ? resolveCiEnvironment(value.slice(0, eq)) : undefined;
+          if (env === undefined) throw new Error('--file expects <environment>=<path>');
+          files[env] = value.slice(eq + 1);
+          break;
+        }
+        case '-o':
+        case '--output':
+          options.workflowPath = requireValue(args, ++i, arg);
+          break;
+        case '--check-network':
+          options.checkNetwork = true;
+          break;
+        case '--no-check-network':
+          options.checkNetwork = false;
+          break;
+        case '--strict':
+          options.strict = true;
+          break;
+        case '--no-sarif':
+          options.sarif = false;
+          break;
+        case '--no-pr-comment':
+          options.prComment = false;
+          break;
+        case '--no-cache':
+          options.cache = false;
+          break;
+        case '--stdout':
+          toStdout = true;
+          break;
+        case '--force':
+          force = true;
+          break;
+        default:
+          throw new Error(`Unknown option "${arg}" for init-ci`);
+      }
+    }
+    const matrix = options.environments ?? ['testnet', 'public'];
+    for (const env of Object.keys(files)) {
+      if (!matrix.includes(env as (typeof matrix)[number])) {
+        throw new Error(`--file names "${env}", which is not in --matrix`);
+      }
+    }
+  } catch (error) {
+    process.stderr.write(`${message(error)}\n`);
+    return 2;
+  }
+
+  let generator: CiMatrixWorkflowGenerator;
+  try {
+    generator = new CiMatrixWorkflowGenerator(options);
+  } catch (error) {
+    process.stderr.write(`${message(error)}\n`);
+    return 2;
+  }
+
+  const yaml = generator.generate();
+  if (toStdout) {
+    process.stdout.write(yaml);
+    return 0;
+  }
+
+  const target = resolve(generator.workflowPath);
+  try {
+    await mkdir(dirname(target), { recursive: true });
+    await writeFile(target, yaml, { encoding: 'utf8', flag: force ? 'w' : 'wx' });
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'EEXIST') {
+      process.stderr.write(`${generator.workflowPath} already exists; pass --force to overwrite\n`);
+      return 1;
+    }
+    process.stderr.write(`${message(error)}\n`);
+    return 2;
+  }
+
+  const listed = Object.entries(generator.files).map(([env, file]) => `  ${env}: ${file}`);
+  process.stdout.write(
+    `Wrote ${generator.workflowPath}\nValidating:\n${listed.join('\n')}\n` +
+      'Commit it, then enable code scanning to see SARIF alerts in the Security tab.\n',
+  );
+  return 0;
+}
+
+/**
+ * `ci-report`: turns one matrix cell's linter output into the environment
+ * report, SARIF file and scorecard fragment. It exits 0 once inputs are valid —
+ * pass/fail is published as `ok=` on $GITHUB_OUTPUT so the workflow can upload
+ * results before failing the job.
+ */
+async function ciReportCommand(args: string[]): Promise<number> {
+  let environment: string | undefined;
+  let file: string | undefined;
+  let lintJsonPath: string | undefined;
+  let lintExitCode = 0;
+  let node: string | undefined;
+  let outDir = 'reports';
+  let checkNetwork = false;
+  let strict = false;
+
+  try {
+    for (let i = 0; i < args.length; i++) {
+      const arg = args[i] as string;
+      if (arg === '--environment') environment = requireValue(args, ++i, arg);
+      else if (arg === '--file') file = requireValue(args, ++i, arg);
+      else if (arg === '--lint-json') lintJsonPath = requireValue(args, ++i, arg);
+      else if (arg === '--lint-exit-code') {
+        lintExitCode = Number(requireValue(args, ++i, arg));
+        if (!Number.isInteger(lintExitCode) || lintExitCode < 0) {
+          throw new Error('--lint-exit-code expects a non-negative integer');
+        }
+      } else if (arg === '--node') node = requireValue(args, ++i, arg);
+      else if (arg === '--out-dir') outDir = requireValue(args, ++i, arg);
+      else if (arg === '--check-network') checkNetwork = true;
+      else if (arg === '--strict') strict = true;
+      else throw new Error(`Unknown option "${arg}" for ci-report`);
+    }
+    if (environment === undefined || file === undefined) {
+      throw new Error(
+        'Usage: stellar-toml-lint ci-report --environment <env> --file <path> ' +
+          '[--lint-json <file>] [--lint-exit-code <n>] [--node <v>] [--out-dir <dir>]',
+      );
+    }
+  } catch (error) {
+    process.stderr.write(`${message(error)}\n`);
+    return 2;
+  }
+
+  const env = resolveCiEnvironment(environment);
+  if (env === undefined) {
+    process.stderr.write(`Unknown environment "${environment}"\n`);
+    return 2;
+  }
+
+  const source = await readFile(resolve(file), 'utf8').catch(() => undefined);
+  const lintJson =
+    lintJsonPath === undefined
+      ? undefined
+      : await readFile(resolve(lintJsonPath), 'utf8').catch(() => undefined);
+  const report = buildCiReport({
+    environment: env,
+    file,
+    ...(node === undefined ? {} : { node }),
+    checkNetwork,
+    strict,
+    lintExitCode,
+    ...(lintJson === undefined ? {} : { lintJson }),
+    isolation: source === undefined ? [] : checkNetworkIsolation(source, env),
+  });
+  if (source === undefined && report.error === undefined) {
+    report.error = `could not read ${file}`;
+    report.ok = false;
+  }
+
+  const markdown = formatEnvironmentScorecard(report);
+  try {
+    const dir = resolve(outDir);
+    await mkdir(dir, { recursive: true });
+    await writeFile(resolve(dir, `${env}.json`), `${JSON.stringify(report, null, 2)}\n`, 'utf8');
+    await writeFile(
+      resolve(dir, `${env}.sarif`),
+      formatCiSarif([report], VERSION, source === undefined ? {} : { [file]: source }),
+      'utf8',
+    );
+    await writeFile(resolve(dir, `${env}.md`), markdown, 'utf8');
+    if (process.env.GITHUB_OUTPUT) {
+      await writeFile(process.env.GITHUB_OUTPUT, `ok=${report.ok}\n`, { flag: 'a' });
+    }
+  } catch (error) {
+    process.stderr.write(`${message(error)}\n`);
+    return 2;
+  }
+
+  process.stdout.write(markdown);
+  return 0;
+}
+
+/** Reads every CI report under `dir`, up to two levels of artifact folders deep. */
+async function readCiReports(dir: string): Promise<CiEnvironmentReport[]> {
+  const reports: CiEnvironmentReport[] = [];
+  const visit = async (path: string, depth: number): Promise<void> => {
+    const entries = await readdir(path, { withFileTypes: true });
+    for (const entry of entries.sort((a, b) => a.name.localeCompare(b.name))) {
+      const full = resolve(path, entry.name);
+      if (entry.isDirectory() && depth < 2) await visit(full, depth + 1);
+      else if (entry.isFile() && entry.name.endsWith('.json')) {
+        try {
+          const parsed: unknown = JSON.parse(await readFile(full, 'utf8'));
+          if (isCiEnvironmentReport(parsed)) reports.push(parsed);
+        } catch {
+          // Not a report; artifacts may carry other JSON.
+        }
+      }
+    }
+  };
+  await visit(dir, 0);
+  return reports;
+}
+
+/** `ci-scorecard`: combines the matrix's reports into the PR comment body. */
+async function ciScorecardCommand(args: string[]): Promise<number> {
+  let input: string | undefined;
+  let output: string | undefined;
+  let runUrl: string | undefined;
+  let commit: string | undefined;
+  try {
+    for (let i = 0; i < args.length; i++) {
+      const arg = args[i] as string;
+      if (arg === '--input') input = requireValue(args, ++i, arg);
+      else if (arg === '--output') output = requireValue(args, ++i, arg);
+      else if (arg === '--run-url') runUrl = requireValue(args, ++i, arg);
+      else if (arg === '--commit') commit = requireValue(args, ++i, arg);
+      else throw new Error(`Unknown option "${arg}" for ci-scorecard`);
+    }
+    if (input === undefined) {
+      throw new Error('Usage: stellar-toml-lint ci-scorecard --input <dir> [--output <file>]');
+    }
+  } catch (error) {
+    process.stderr.write(`${message(error)}\n`);
+    return 2;
+  }
+
+  let reports: CiEnvironmentReport[];
+  try {
+    reports = await readCiReports(resolve(input));
+  } catch (error) {
+    process.stderr.write(`${message(error)}\n`);
+    return 2;
+  }
+  const markdown = formatCiScorecard(reports, {
+    ...(runUrl ? { runUrl } : {}),
+    ...(commit ? { commit } : {}),
+  });
+  if (output === undefined) process.stdout.write(markdown);
+  else await writeFile(resolve(output), markdown, 'utf8');
+  return 0;
+}
+
 async function main(argv: string[]): Promise<number> {
+  if (argv[0] === '--mcp') {
+    const { StellarTomlMcpServer } = await import('./mcp/server.js');
+    const server = new StellarTomlMcpServer();
+    server.start();
+    await new Promise<void>((resolveClose) => {
+      process.stdin.on('end', () => resolveClose());
+      process.stdin.resume();
+    });
+    return 0;
+  }
+  if (argv[0] === 'audit-clock-skew') return runClockSkewCli(argv.slice(1));
+  if (argv[0] === 'audit-idempotency') return runIdempotencyCli(argv.slice(1));
+  if (argv[0] === 'generate-sbom') return runGenerateSbomCli(argv.slice(1));
+  if (argv[0] === 'audit-sri') return runSriCli(argv.slice(1));
+  if (argv[0] !== undefined && AUDIT_COMMANDS.has(argv[0])) {
+    return runAuditCommand(argv);
+  }
+  // `--bundle-offline <out>` is the flag form of `bundle create --out <out>`.
+  if (argv[0] === '--bundle-offline') argv = ['bundle', 'create', '--out', ...argv.slice(1)];
+  if (argv[0] !== undefined && SUBCOMMANDS.has(argv[0])) {
+    try {
+      return await runSubcommand(argv[0], argv.slice(1));
+    } catch (error) {
+      const text =
+        error instanceof MainnetSafetyGuardError
+          ? `${error.name}: ${error.message}`
+          : message(error);
+      process.stderr.write(`${text}\n`);
+      return 2;
+    }
+  }
+
+  if (argv[0] === 'test-kms-signer') {
+    try {
+      return await runKmsSignerCommand(argv.slice(1));
+    } catch (error) {
+      const text = error instanceof KmsError ? `${error.code}: ${error.message}` : message(error);
+      process.stderr.write(`${text}\n`);
+      return error instanceof KmsError && !isKmsUsageError(error.code) ? 1 : 2;
+    }
+  }
+
+  // `verify-promotions --domain <domain>` is the flag form with quotes enabled.
+  if (argv[0] === 'verify-promotions') {
+    argv = ['--verify-promotions', '--check-network', ...argv.slice(1)];
+  }
+  // `verify-por-feed` / `verify-solana-bridge --domain <domain>` are the flag forms with RPC queries.
+  if (argv[0] === 'verify-por-feed' || argv[0] === 'verify-solana-bridge') {
+    const flag = argv[0] === 'verify-por-feed' ? '--verify-por-feed' : '--verify-solana-bridge';
+    argv = [flag, '--check-network', ...argv.slice(1)];
+  }
+  if (argv[0] === 'audit-wormhole-vaa') return auditWormholeVaaCommand(argv.slice(1));
+  if (argv[0] === 'verify-attestations') {
+    argv = ['--verify-attestations', '--check-network', ...argv.slice(1)];
+  }
+  if (argv[0] === 'benchmark-bridge-latency') return benchmarkBridgeLatencyCommand(argv.slice(1));
+  if (argv[0] === 'audit-bridge-quorum') {
+    argv = ['--audit-bridge-quorum', '--check-network', ...argv.slice(1)];
+  }
+  if (argv[0] === 'audit-ciphers') return auditCiphersCommand(argv.slice(1));
+  // `sep38-volatility --domain <domain>` books live quotes, so network is implied.
+  if (argv[0] === 'sep38-volatility') {
+    argv = ['--audit-sep38-volatility', '--check-network', ...argv.slice(1)];
+  }
+  // `sep38-spreads --domain <domain>` requests live indicative and firm quotes.
+  if (argv[0] === 'sep38-spreads') {
+    argv = ['--audit-sep38-spreads', '--check-network', ...argv.slice(1)];
+  }
+  if (argv[0] === 'refactor') return refactorCommand(argv.slice(1));
+  if (argv[0] === 'profile-wasm-heap') return runHeapProfileCommand(argv.slice(1));
+  if (argv[0] === 'audit-clawbacks') return auditClawbacks(argv.slice(1));
+  if (argv[0] === 'dispatch-alert') return dispatchAlert(argv.slice(1));
+  if (argv[0] === 'audit-coop-coep') return auditCoopCoep(argv.slice(1));
+  if (argv[0] === 'verify-federation-sync') return verifyFederationSyncCommand(argv.slice(1));
+  if (argv[0] === 'verify-sep31-sep12') return verifySep31Sep12Command(argv.slice(1));
+  if (argv[0] === 'verify-browser-bundle') return verifyBrowserBundleCommand(argv.slice(1));
+  if (argv[0] === 'sync-directory') return syncDirectory(argv.slice(1));
+  if (argv[0] === 'verify-archive-gpg') return verifyArchiveGpgCommand(argv.slice(1));
+  if (argv[0] === 'audit-quorum') return auditQuorumCommand(argv.slice(1));
+  if (argv[0] === 'verify-archive-lag') return verifyArchiveLagCommand(argv.slice(1));
+  if (argv[0] === 'score-diversity') return scoreDiversityCommand(argv.slice(1));
+  if (argv[0] === 'trace-scp') return traceScpCommand(argv.slice(1));
+  if (argv[0] === 'audit-wasm-simd') return auditWasmSimd(argv.slice(1));
+  if (argv[0] === 'audit-bun-compat') return auditBunCompatCommand(argv.slice(1));
+  if (argv[0] === 'forensics') return forensicsCommand(argv.slice(1));
+  if (argv[0] === 'aggregate-private') return aggregatePrivateCommand(argv.slice(1));
+  if (argv[0] === 'audit-wasm-memory') return auditWasmMemory(argv.slice(1));
+  if (argv[0] === 'auth-tree') return authTreeCommand(argv.slice(1));
+  if (argv[0] === 'simulate-merge') return simulateMergeCommand(argv.slice(1));
+  if (argv[0] === 'audit-bump-seq') return auditBumpSeqCommand(argv.slice(1));
+  if (argv[0] === 'audit-signature-replay' || argv[0] === '--audit-signature-replay') {
+    return auditSignatureReplayCommand(argv.slice(1));
+  }
+  if (argv[0] === 'verify-provenance') return verifyProvenance(argv.slice(1));
+  if (argv[0] === 'audit-dockerfile') return auditContainer(argv.slice(1));
+  if (argv[0] === 'migrate') return migrateCommand(argv.slice(1), shouldUseColor());
+  if (argv[0] === 'verify-metrics') return verifyMetricsCommand(argv.slice(1));
+  if (argv[0] === 'probe-sla') return probeSlaCommand(argv.slice(1));
+  if (argv[0] === 'calculate-uptime') return calculateUptimeCommand(argv.slice(1));
+  if (argv[0] === 'monitor-sponsor') return monitorSponsor(argv.slice(1));
+  if (argv[0] === 'audit-error-taxonomy') return auditErrorTaxonomyCommand(argv.slice(1));
+  if (argv.includes('--audit-error-taxonomy')) return auditErrorTaxonomyCommand(argv);
+  if (argv[0] === 'audit-key-separation') return auditKeySeparationCommand(argv.slice(1));
+  if (argv[0] === 'audit-sep10-isolation') return auditSep10IsolationCommand(argv.slice(1));
+  if (argv[0] === 'audit-sep24-security') return auditSep24SecurityCommand(argv.slice(1));
+  if (argv[0] === 'verify-refund') return verifyRefundCommand(argv.slice(1));
+  if (argv[0] === 'verify-delivery-methods') return verifyDeliveryMethodsCommand(argv.slice(1));
+  if (argv[0] === '--audit-sep24-security') {
+    return auditSep24SecurityCommand(argv.slice(1));
+  }
+  if (argv[0] === 'init-ci') return initCiCommand(argv.slice(1));
+  if (argv[0] === 'ci-report') return ciReportCommand(argv.slice(1));
+  if (argv[0] === 'ci-scorecard') return ciScorecardCommand(argv.slice(1));
+  if (argv[0] === 'generate-terraform') return generateTerraformCommand(argv.slice(1));
+  if (argv[0] === 'generate-collection') return generateCollectionCommand(argv.slice(1));
+  if (argv[0] === 'generate-graphql') return generateGraphqlCommand(argv.slice(1));
+  if (argv[0] === 'generate-proto') return generateProtoCommand(argv.slice(1));
+  if (argv[0] === 'generate-sdk') return generateSdkCommand(argv.slice(1));
+  if (argv[0] === 'generate-asyncapi') return generateAsyncapiCommand(argv.slice(1));
+  if (argv[0] === 'verify-deeplinks') return verifyDeepLinksCommand(argv.slice(1));
+  if (argv.includes('--serve-rpc')) return serveRpcCommand(argv);
+  if (argv[0] === 'audit-validator-rotation') return auditValidatorRotationCommand(argv.slice(1));
+  if (argv[0] === 'verify-rate-headers') return verifyRateHeadersCommand(argv.slice(1));
+  if (argv[0] === 'audit-flood-policy') return auditFloodPolicyCommand(argv.slice(1));
+  if (argv[0] === 'audit-tls') return auditTlsCommand(argv.slice(1));
+  if (argv[0] === 'detect-drift') return detectDriftCommand(argv.slice(1));
+  if (argv[0] === 'soroban-ttl') return sorobanTtlCommand(argv.slice(1));
+  if (argv[0] === 'verify-provenance') return verifyProvenance(argv.slice(1));
+  if (argv[0] === 'audit-dockerfile') return auditContainer(argv.slice(1));
+  if (argv[0] === 'format') return formatCommand(argv.slice(1));
+  if (argv[0] === 'diff') return diffCommand(argv.slice(1));
+  if (argv[0] === 'init') return initCommand(argv.slice(1));
+  if (argv[0] === 'generate-dashboards') return generateDashboardsCommand(argv.slice(1));
+  if (argv[0] === 'export-schema') return exportSchemaCommand(argv.slice(1));
   let cli: Cli;
   try {
     const parsed = parseArgs(argv);
@@ -661,29 +4430,114 @@ async function main(argv: string[]): Promise<number> {
     return 2;
   }
 
-  if (cli.installHook !== undefined || cli.uninstallHook !== undefined) {
-    return runHookCommand(cli);
-  }
-
-  if (cli.formatFile) return formatFiles(cli);
-  if (cli.formatStyle !== undefined) return formatStyleFiles(cli);
-  if (cli.semanticHash) return printSemanticHashes(cli);
-
-  // The explorer is about rules, not about a file, so it runs before any path
-  // is read and needs no file argument.
-  if (cli.exploreRules) {
-    return runRuleExplorerCli(allRules, { stdin: process.stdin, stdout: process.stdout });
-  }
-
-  // Readiness draws its own report, so it only has a text and a JSON form.
-  if (cli.readiness && cli.format !== 'text' && cli.format !== 'json') {
+  if (cli.fix && cli.fixInteractive) {
     process.stderr.write(
-      `--readiness supports --format text or --format json; drop --format ${cli.format}.\n\nRun with --help for usage.\n`,
+      'Use either --fix or --fix-interactive, not both.\n\nRun with --help for usage.\n',
+    );
+    return 2;
+  }
+
+  if (cli.runSandboxedPlugin !== undefined) {
+    return runSandboxedPlugin(cli.runSandboxedPlugin, cli.sandboxFuel);
+  }
+  if (cli.auditOfflinePwa !== undefined) return auditOfflinePwa(cli.auditOfflinePwa);
+  if (cli.auditEdgeCompatibility !== undefined) {
+    return auditEdgeCompatibility(cli.auditEdgeCompatibility);
+  }
+  if (cli.verifyWasmStreaming !== undefined) {
+    return verifyWasmStreaming(cli.verifyWasmStreaming);
+  }
+
+  if (cli.dryRun && !cli.sortKeys && !cli.pruneOrphaned) {
+    process.stderr.write(
+      '--dry-run has nothing to preview without --sort-keys or --prune-orphaned.\n\nRun with --help for usage.\n',
     );
     return 2;
   }
 
   const color = cli.color ?? shouldUseColor();
+
+  if (cli.explain !== undefined) {
+    if (cli.format !== 'text' && cli.format !== 'json' && cli.format !== 'markdown') {
+      process.stderr.write(
+        `--explain supports --format text, json, or markdown, not "${cli.format}".\n`,
+      );
+      return 2;
+    }
+    try {
+      process.stdout.write(new RuleExplainer().explain(cli.explain, { format: cli.format, color }));
+    } catch (error) {
+      process.stderr.write(`${message(error)}\n`);
+      return 2;
+    }
+    return 0;
+  }
+
+  if (cli.listRules) {
+    const explainer = new RuleExplainer();
+    const options = {
+      ...(cli.category !== undefined ? { category: cli.category } : {}),
+      ...(cli.fixableOnly ? { fixableOnly: true } : {}),
+    };
+    if (cli.format === 'json') {
+      process.stdout.write(`${JSON.stringify(explainer.listDocs(options), null, 2)}\n`);
+    } else if (cli.format === 'markdown') {
+      const lines = explainer
+        .listDocs(options)
+        .map((doc) => `- \`${doc.id}\` (${doc.severity}) — ${doc.summary}`);
+      process.stdout.write(`${lines.join('\n')}\n`);
+    } else if (cli.format === 'text') {
+      process.stdout.write(explainer.list({ ...options, color }));
+    } else {
+      process.stderr.write(
+        `--list-rules supports --format text, json, or markdown, not "${cli.format}".\n`,
+      );
+      return 2;
+    }
+    return 0;
+  }
+
+  if (cli.fixInteractive) {
+    try {
+      assertInteractiveTTY(process.stdin, process.stdout);
+    } catch {
+      process.stderr.write(`${INTERACTIVE_TTY_GUIDANCE}\n`);
+      return 2;
+    }
+  }
+
+  if (cli.sortKeys) return sortKeysCommand(cli, color);
+  if (cli.detectOrphans || cli.pruneOrphaned) return orphanCommand(cli, color);
+
+  // Plugins load once, here, before the first file: `lint()` stays synchronous and
+  // keeps the filesystem out of the core, and a broken plugin is a usage error
+  // rather than a finding repeated against every input. `runLint` closes over
+  // these, so `--watch` and `--domain` get the same rules as a plain file run.
+  let pluginRules: SemanticRule[] = [];
+  if (cli.rulesDir.length > 0 || cli.plugins.length > 0) {
+    try {
+      pluginRules = await loadPluginRules({
+        dirs: cli.rulesDir,
+        modules: cli.plugins,
+        reservedIds: allRules.map((rule) => rule.id),
+      });
+    } catch (error) {
+      process.stderr.write(`${message(error)}\n`);
+      return 2;
+    }
+    // `parseArgs` could not know these ids yet; now that it does, a typo in
+    // `--off/--error/--warn` fails the same way it does without plugins.
+    const loadedIds = pluginRules.map((rule) => rule.id);
+    for (const id of Object.keys(cli.rules)) assertKnownRule(id, undefined, loadedIds);
+    if (!cli.quiet && loadedIds.length > 0) {
+      process.stderr.write(`Loaded ${loadedIds.length} plugin rule(s): ${loadedIds.join(', ')}\n`);
+    }
+  }
+  const pluginRuleIds = pluginRules.map((rule) => rule.id);
+  // Absent rather than empty: an option that is not set is the same run as
+  // before plugins existed, and `lint()` only ever touches the engine when it is.
+  const pluginOptions: Pick<LintOptions, 'semanticRules'> =
+    pluginRules.length > 0 ? { semanticRules: pluginRules } : {};
 
   const runLint = async (cli: Cli, color: boolean): Promise<number> => {
     if (cli.lsp) {
@@ -695,57 +4549,67 @@ async function main(argv: string[]): Promise<number> {
       return 0;
     }
 
-    const results: { name: string; result: LintResult }[] = [];
-    const reviewSources: PullRequestReviewSource[] = [];
-    // Each linted file's contract error catalogues, kept for the text report.
-    const catalogues: ContractErrorCatalogue[] = [];
+    const results: { name: string; result: LintResult; source?: string }[] = [];
     // Project defaults from .stellartomlrc.json, overridden by any CLI flag.
     let strict = cli.strict;
     let maxWarnings = cli.maxWarnings;
-    const transport = cli.mockFixtures !== undefined ? createFixtureFetch(cli.mockFixtures) : fetch;
-    // OTel, when a collector is configured. One exporter and one tracer for the
-    // whole process: the rule spans, the HTTP spans and the metrics then share a
-    // trace id, which is the point of sending them at all.
-    const otel =
-      cli.otelEndpoint === undefined
-        ? undefined
-        : new OtelExporter({
-            endpoint: cli.otelEndpoint,
-            ...(cli.otelServiceName === undefined ? {} : { serviceName: cli.otelServiceName }),
-            scopeVersion: VERSION,
-          });
-    const otelTracer = otel?.tracer();
-    const fetchImpl =
-      otelTracer === undefined ? transport : instrumentedFetch(transport, otelTracer);
-    // Passed into `lint`/`lintDomain` as their rule hook, so per-rule durations
-    // come from the loop that actually runs the rules rather than a guess.
-    const otelRuleHook =
-      otelTracer === undefined ? {} : { instrumentRule: ruleSpanRecorder(otelTracer) };
 
+    let harRecorder: HarReplayEngine | undefined;
     try {
-      if (cli.diff) {
-        const basePath = cli.diff.base ?? cli.paths[0] ?? DEFAULT_PATH;
-        const targetPath = cli.diff.target;
-        const baseSource = await readFile(basePath, 'utf8');
-        const targetSource = await readFile(targetPath, 'utf8');
-        const differences = compareToml(baseSource, targetSource);
-        if (cli.diffStyle === 'side-by-side') {
-          process.stdout.write(
-            renderSplitDiff(baseSource, targetSource, {
-              base: basePath,
-              target: targetPath,
-              color,
-            }),
-          );
-        }
-        process.stdout.write(
-          formatDiff(differences, { base: basePath, target: targetPath }, { color }),
-        );
-        return hasBreakingChanges(differences) ? 1 : 0;
+      // Fixture / HAR replay mode replaces the transport for every network-bound
+      // check, so a hermetic run can never reach the internet by accident.
+      const assetCache = process.env[ASSET_CACHE_ENV];
+      let fetchImpl: typeof fetch;
+      if (cli.replayHar !== undefined) {
+        const engine = await HarReplayEngine.fromFile(cli.replayHar);
+        fetchImpl = engine.createReplayFetch();
+      } else if (cli.mockFixtures !== undefined) {
+        fetchImpl = createFixtureFetch(cli.mockFixtures);
+      } else if (assetCache) {
+        fetchImpl = createAssetCacheFetch(fetch, resolve(assetCache));
+      } else {
+        fetchImpl = fetch;
+      }
+      if (cli.recordHar !== undefined) {
+        harRecorder = new HarReplayEngine();
+        fetchImpl = harRecorder.createRecordingFetch(fetchImpl);
       }
 
-      if (cli.domain && cli.paths.length === 0) {
-        const config = await loadConfig(process.cwd());
+      if (cli.auditIac !== undefined) {
+        const { issues } = new IacDeploymentValidator().audit(cli.auditIac);
+        const severity = cli.rules[IAC_DEPLOYMENT_RULE];
+        results.push({
+          name: cli.auditIac,
+          result: finalize(
+            severity === 'off'
+              ? []
+              : issues.map((issue) => ({
+                  rule: IAC_DEPLOYMENT_RULE,
+                  category: 'gitops',
+                  severity: severity ?? issue.severity,
+                  message: issue.message,
+                  path: issue.file,
+                })),
+            { strict },
+            undefined,
+          ),
+        });
+      } else if (cli.auditK8sManifests !== undefined) {
+        const files = await manifestFiles(cli.auditK8sManifests);
+        if (files.length === 0) {
+          throw new Error(`No Kubernetes YAML manifests found at ${cli.auditK8sManifests}.`);
+        }
+
+        const auditor = new K8sIngressCertManagerAuditor();
+        for (const file of files) {
+          const source = await readFile(file, 'utf8');
+          results.push({
+            name: file,
+            result: auditor.audit(source, { strict: cli.strict, rules: cli.rules }),
+          });
+        }
+      } else if (cli.domain && cli.paths.length === 0) {
+        const config = await loadConfig(process.cwd(), pluginRuleIds);
         strict = strict || config.strict;
         maxWarnings ??= config.maxWarnings;
         const rules = { ...config.rules, ...cli.rules };
@@ -755,294 +4619,56 @@ async function main(argv: string[]): Promise<number> {
             strict,
             rules,
             checkNetwork: cli.checkNetwork,
-            ...(cli.mockFixtures === undefined ? {} : { mockFixtures: cli.mockFixtures }),
             followLinks: true,
-            ...otelRuleHook,
+            ...pluginOptions,
           },
           fetchImpl,
         );
+        if (cli.auditSecrets) {
+          const host = cli.domain.replace(/^https?:\/\//, '').replace(/\/.*$/, '');
+          let secretSource: string | undefined;
+          try {
+            const response = await fetchImpl(`https://${host}/.well-known/stellar.toml`, {
+              redirect: 'follow',
+            });
+            if (response.ok) secretSource = await response.text();
+          } catch {
+            // The parsed document is still scanned when the refetch fails.
+          }
+          const halted = await auditSecretsOrHalt(domainResult.parsed, secretSource, rules);
+          if (halted !== undefined) return halted;
+        }
+        if (cli.auditVaultSecrets) {
+          const host = cli.domain.replace(/^https?:\/\//, '').replace(/\/.*$/, '');
+          const response = await fetchImpl(`https://${host}/.well-known/stellar.toml`, {
+            redirect: 'follow',
+          });
+          if (!response.ok) {
+            process.stderr.write(
+              `Could not fetch https://${host}/.well-known/stellar.toml: HTTP ${response.status}\n`,
+            );
+            return 2;
+          }
+          const halted = await auditVaultSecretsOrHalt('stellar.toml', await response.text());
+          if (halted !== undefined) return halted;
+        }
         if (domainResult.parsed && cli.checkNetwork) {
           const networkDiagnostics: Diagnostic[] = [
-            ...(cli.verifySep10 && typeof domainResult.parsed.WEB_AUTH_ENDPOINT === 'string'
-              ? await verifySep10(
-                  domainResult.parsed.WEB_AUTH_ENDPOINT,
-                  typeof domainResult.parsed.SIGNING_KEY === 'string'
-                    ? domainResult.parsed.SIGNING_KEY
-                    : '',
-                  {
-                    rules,
-                    fetchImpl,
-                    ...(cli.domain === undefined ? {} : { homeDomain: cli.domain }),
-                  },
-                )
-              : []),
-            ...(cli.mockFixtures === undefined
-              ? await auditEmailDns(domainResult.parsed, { rules })
-              : []),
             ...(await checkHistoryPublish(domainResult.parsed, fetchImpl, { rules })),
-            ...(await checkArchiveDiff(domainResult.parsed, fetchImpl, { rules })),
-            ...(cli.verifyBuckets
-              ? await checkBucketIntegrity(domainResult.parsed, fetchImpl, { rules })
-              : []),
-            ...(cli.verifyBuckets
-              ? await checkBucketStreams(domainResult.parsed, fetchImpl, { rules })
-              : []),
-            ...(cli.verifyHistoryGaps
-              ? await checkHistoryGaps(domainResult.parsed, fetchImpl, { rules })
-              : []),
-            ...(cli.crawlHistory
-              ? await checkHistoryChain(domainResult.parsed, fetchImpl, { rules })
-              : []),
-            ...(cli.auditQuorum || cli.auditSecurity
-              ? await auditQuorumSets(domainResult.parsed, fetchImpl, { rules })
-              : []),
-            ...(cli.auditQuorum
-              ? await checkSplitBrain(domainResult.parsed, fetchImpl, { rules })
-              : []),
-            ...(cli.auditQuorum
-              ? await checkByzantineResilience(domainResult.parsed, fetchImpl, { rules })
-              : []),
-            ...(await checkValidatorTelemetry(domainResult.parsed, fetchImpl, { rules })),
+            ...(await auditTomlAuthTree(domainResult.parsed, fetchImpl, {
+              rules,
+              ...(cli.sorobanRpc !== undefined ? { rpcUrl: cli.sorobanRpc } : {}),
+            })),
             ...(cli.verifyDnssec
               ? await checkDnsIntegrity(domainResult.parsed, fetchImpl, {
                   rules,
                   domain: cli.domain,
                 })
               : []),
-            ...(cli.verifyDnssecChain
-              ? await verifyDnssecChain(domainResult.parsed, {
-                  rules,
-                  domain: cli.domain,
-                  fetchImpl,
-                })
-              : []),
-            ...(cli.auditSecurity
-              ? await checkTokenBinding(domainResult.parsed, fetchImpl, {
-                  rules,
-                  domain: cli.domain,
-                })
-              : []),
-            ...(cli.auditSecurity && cli.mockFixtures === undefined
-              ? await auditCaa(domainResult.parsed, { rules, domain: cli.domain })
-              : []),
-            ...(cli.checkNetwork && cli.mockFixtures === undefined
-              ? await checkSniFallback(domainResult.parsed, { rules })
-              : []),
-            ...(cli.auditSecurity && cli.mockFixtures === undefined
-              ? await checkSubdomainTakeover(domainResult.parsed, { rules })
-              : []),
-            ...(await checkSigningKeyRevocation(domainResult.parsed, { rules, fetchImpl })),
-            ...(await checkSigningKeyMultisig(domainResult.parsed, { rules, fetchImpl })),
-            ...(await checkMpcGovernance(domainResult.parsed, { rules, fetchImpl })),
-            ...(await checkKeyRotation(domainResult.parsed, {
-              rules,
-              fetchImpl,
-              ...(cli.domain === undefined ? {} : { domain: cli.domain }),
-            })),
-            ...(cli.auditReserves
-              ? await checkProofOfReserve(domainResult.parsed, fetchImpl, {
-                  rules,
-                  ...(cli.evmRpc === undefined ? {} : { evmRpcUrl: cli.evmRpc }),
-                })
-              : []),
-            ...(await checkImmutabilityClaims(domainResult.parsed, fetchImpl, { rules })),
-            ...(await simulateTrustlineFreezing(domainResult.parsed, fetchImpl, { rules })),
-            ...(await checkCertificateTransparencyFromDocument(domainResult.parsed, {
-              rules,
-              fetchImpl,
-            })),
-            ...(cli.auditDiversity && cli.mockFixtures === undefined
-              ? await checkValidatorDiversityFromDocument(domainResult.parsed, { rules })
-              : []),
-            // Offline signer/threshold analysis (only fires for documents that
-            // declare a SIGNERS/THRESHOLDS block).
-            ...checkSignatureStateMachineFromDocument(domainResult.parsed, { rules }),
-            ...(cli.mockFixtures === undefined
-              ? await checkRateLimitResilience({
-                  rules,
-                  horizonUrl: horizonUrlFor(
-                    typeof domainResult.parsed.NETWORK_PASSPHRASE === 'string'
-                      ? domainResult.parsed.NETWORK_PASSPHRASE
-                      : undefined,
-                  ),
-                  fetchImpl,
-                })
-              : []),
-            ...(cli.verifySep6
-              ? await verifySep6Integration(domainResult.parsed, fetchImpl, { rules })
-              : []),
-            ...(cli.verifySep31
-              ? await verifySep31(domainResult.parsed, fetchImpl, { rules })
-              : []),
-            ...(cli.verifySep31 ||
-            (cli.checkNetwork && domainResult.parsed?.DIRECT_PAYMENT_SERVER !== undefined)
-              ? await validateSep31KycMatrix(domainResult.parsed, fetchImpl, { rules })
-              : []),
-            // The webhook listener opens a local socket and waits for a real
-            // callback, so a hermetic fixture run skips it.
-            ...(cli.verifySep31 && cli.mockFixtures === undefined
-              ? await verifySep31Webhooks(domainResult.parsed, fetchImpl, { rules })
-              : []),
-            ...(cli.verifySep30 && domainResult.parsed?.RECOVERY_SERVER !== undefined
-              ? [
-                  ...(await verifySep30(domainResult.parsed, fetchImpl, { rules })),
-                  ...(await coordinateSep30Recovery(domainResult.parsed, fetchImpl, { rules })),
-                ]
-              : []),
-            ...(cli.verifySep8 ? await verifySep8(domainResult.parsed, fetchImpl, { rules }) : []),
-            ...(cli.verifySep8Webhook
-              ? await verifySep8Webhook(domainResult.parsed, fetchImpl, { rules })
-              : []),
-            ...(cli.verifyIpfs
-              ? await validateIpfsMetadata(domainResult.parsed, fetchImpl, { rules })
-              : []),
-            ...(cli.verifySep38
-              ? await verifySep38(domainResult.parsed, fetchImpl, { rules })
-              : []),
-            ...(cli.auditFees
-              ? await checkCrossSepFees(domainResult.parsed, fetchImpl, { rules })
-              : []),
-            ...(cli.verifySep24
-              ? await verifySep24(domainResult.parsed, fetchImpl, { rules })
-              : []),
-            ...(cli.verifyPostmessage
-              ? await checkSep24PostMessage(domainResult.parsed, fetchImpl, {
-                  rules,
-                  ...(cli.postmessageUrl !== undefined ? { url: cli.postmessageUrl } : {}),
-                })
-              : []),
-            ...(cli.verifySep12Deletion && cli.checkNetwork
-              ? await verifySep12Deletion(domainResult.parsed, fetchImpl, { rules })
-              : []),
-            ...(cli.verifySep24QuoteLock && cli.checkNetwork
-              ? await verifySep24QuoteLock(domainResult.parsed, fetchImpl, { rules })
-              : []),
-            ...(cli.simulateSep24 && cli.checkNetwork
-              ? await simulateSep24Lifecycle(domainResult.parsed, fetchImpl, { rules })
-              : []),
-            ...(await auditMultiTenantRouting(domainResult.parsed, fetchImpl, {
-              rules,
-              ...(cli.domain === undefined ? {} : { domain: cli.domain }),
-              ...(cli.tenantHosts === undefined ? {} : { tenantHosts: cli.tenantHosts }),
-            })),
-            ...(cli.verifyClawback && cli.checkNetwork
-              ? await simulateClawback(domainResult.parsed, fetchImpl, {
-                  rules,
-                  ...(cli.sorobanRpc !== undefined ? { rpcUrl: cli.sorobanRpc } : {}),
-                })
-              : []),
             ...(cli.crawlPeers && cli.mockFixtures === undefined
               ? await checkOverlayPeers(domainResult.parsed, { rules })
               : []),
-            ...(cli.crawlTopology && cli.mockFixtures === undefined
-              ? await checkOverlayTopology(domainResult.parsed, { rules })
-              : []),
-            ...(cli.auditDos && cli.mockFixtures === undefined
-              ? await checkOverlayDos(domainResult.parsed, { rules })
-              : []),
-            ...(cli.mockFixtures === undefined
-              ? await checkValidatorDnsDiscovery(domainResult.parsed, { rules })
-              : []),
-            ...(cli.auditMultisig
-              ? await checkThresholdOptimizer(domainResult.parsed, { rules, fetchImpl })
-              : []),
-            ...(await checkNetworkConsistency(domainResult.parsed, fetchImpl, { rules })),
-            // The handshake dials each peer directly, so a hermetic run skips it.
-            ...(cli.verifyOverlay && cli.mockFixtures === undefined
-              ? await checkOverlayHandshake(domainResult.parsed, { rules })
-              : []),
-            ...(cli.verifyOverlay && cli.mockFixtures === undefined
-              ? await checkOverlayCipher(domainResult.parsed, { rules })
-              : []),
-            // A certificate probe opens its own socket rather than going
-            // through the fixture transport, so hermetic runs skip it.
-            ...(cli.mockFixtures === undefined
-              ? await checkCertExpiry(domainResult.parsed, { rules })
-              : []),
-            ...(await checkHsts(domainResult.parsed, fetchImpl, { rules })),
-            // The ALPN probe opens its own TLS socket for the same reason.
-            ...(cli.mockFixtures === undefined
-              ? await auditHttpVersions(domainResult.parsed, { rules, domain: cli.domain })
-              : []),
-            ...(cli.mockFixtures === undefined
-              ? await auditTlsForwardSecrecy(domainResult.parsed, { rules, domain: cli.domain })
-              : []),
-            // The peer-port probe dials raw TCP for the same reason.
-            ...(cli.mockFixtures === undefined
-              ? await checkPeerPortReachability(domainResult.parsed, { rules })
-              : []),
-            // DNS + raw IPv6 sockets, outside the fixture transport.
-            ...(cli.checkIpv6 && cli.mockFixtures === undefined
-              ? await auditIpv6Reachability(domainResult.parsed, { rules, domain: cli.domain })
-              : []),
-            ...(cli.auditRouting && cli.mockFixtures === undefined
-              ? await auditBgpRoutes(domainResult.parsed, {
-                  rules,
-                  domain: cli.domain,
-                  fetchImpl,
-                  expectedAsns: cli.expectedAsns,
-                })
-              : []),
-            ...(cli.verifyDirectorySync
-              ? await validateAnchorDiscovery(domainResult.parsed, {
-                  rules,
-                  fetchImpl,
-                  domain: cli.domain,
-                  ...(cli.directoryFeeds === undefined
-                    ? {}
-                    : {
-                        directories: cli.directoryFeeds.map((url) => ({ name: url, url })),
-                      }),
-                })
-              : []),
-            ...(await auditTomlContractEnvMeta(domainResult.parsed, fetchImpl, {
-              rules,
-              ...(cli.sorobanRpc !== undefined ? { rpcUrl: cli.sorobanRpc } : {}),
-            })),
-            ...(cli.checkParity
-              ? await auditTomlContractParity(domainResult.parsed, fetchImpl, { rules })
-              : []),
-            ...(await auditTomlContractEvents(domainResult.parsed, fetchImpl, {
-              rules,
-              ...(cli.sorobanRpc !== undefined ? { rpcUrl: cli.sorobanRpc } : {}),
-            })),
-            ...(await auditTomlContractAdmins(domainResult.parsed, fetchImpl, {
-              rules,
-              ...(cli.sorobanRpc !== undefined ? { rpcUrl: cli.sorobanRpc } : {}),
-            })),
-            ...(await auditTomlContractAuth(domainResult.parsed, fetchImpl, {
-              rules,
-              ...(cli.sorobanRpc !== undefined ? { rpcUrl: cli.sorobanRpc } : {}),
-            })),
-            ...(cli.simulateSoroban
-              ? await auditTomlContractSimulation(domainResult.parsed, fetchImpl, {
-                  rules,
-                  ...(cli.sorobanRpc !== undefined ? { rpcUrl: cli.sorobanRpc } : {}),
-                })
-              : []),
-            ...(cli.sorobanRentAudit
-              ? await auditTomlStorageFootprint(domainResult.parsed, fetchImpl, {
-                  rules,
-                  ...(cli.sorobanRpc !== undefined ? { rpcUrl: cli.sorobanRpc } : {}),
-                })
-              : []),
-            ...(cli.sorobanInstanceStorageAudit
-              ? await auditTomlInstanceStorage(domainResult.parsed, fetchImpl, {
-                  rules,
-                  ...(cli.sorobanRpc !== undefined ? { rpcUrl: cli.sorobanRpc } : {}),
-                })
-              : []),
           ];
-          // Audit on-chain account data entries for SIGNING_KEY and ACCOUNTS (domain path)
-          const domainTomlSource = await (
-            await fetchImpl(`https://${cli.domain}/.well-known/stellar.toml`)
-          ).text();
-          networkDiagnostics.push(
-            ...(await auditTomlAccountData(domainResult.parsed, domainTomlSource, fetchImpl, {
-              rules,
-              domain: cli.domain,
-            })),
-          );
           if (networkDiagnostics.length > 0) {
             domainResult = finalize(
               [...domainResult.diagnostics, ...networkDiagnostics],
@@ -1051,69 +4677,127 @@ async function main(argv: string[]): Promise<number> {
             );
           }
         }
+        if (domainResult.parsed && cli.auditEvents) {
+          const eventDiagnostics = await auditTomlEvents(domainResult.parsed, fetchImpl, {
+            rules,
+            ...(cli.sorobanRpc !== undefined ? { rpcUrl: cli.sorobanRpc } : {}),
+          });
+          if (eventDiagnostics.length > 0) {
+            domainResult = finalize(
+              [...domainResult.diagnostics, ...eventDiagnostics],
+              { strict },
+              domainResult.parsed,
+            );
+          }
+        }
+        if (domainResult.parsed) {
+          const extra = await runExtraAudits(
+            cli,
+            domainResult.parsed,
+            fetchImpl,
+            rules,
+            cli.domain,
+          );
+          if (extra.length > 0) {
+            domainResult = finalize(
+              [...domainResult.diagnostics, ...extra],
+              { strict },
+              domainResult.parsed,
+            );
+          }
+        }
         results.push({ name: cli.domain, result: domainResult });
       } else {
         const paths = await expandInputs(cli.paths.length > 0 ? cli.paths : [DEFAULT_PATH]);
-
-        if (cli.fix && cli.dryRun) {
-          for (const path of paths) {
-            const config = await loadConfig(path === '-' ? process.cwd() : dirname(resolve(path)));
-            const rules = { ...config.rules, ...cli.rules };
-            const source = path === '-' ? await readStdin() : await readFile(path, 'utf8');
-            const fileResult = lint(source, { rules });
-            const fixed = applyFixes(source, fileResult.diagnostics);
-            if (fixed !== source) {
-              const loss = detectCommentLoss(source, fixed);
-              if (loss !== undefined) {
-                process.stderr.write(`${path === '-' ? 'stdin' : path}: ${loss.message}\n`);
-                return 2;
-              }
-              const diff = generateDiff(source, fixed, path === '-' ? 'stdin' : path);
-              process.stdout.write(diff);
-            }
-          }
-          return 0;
-        }
-
         for (const path of paths) {
-          const config = await loadConfig(path === '-' ? process.cwd() : dirname(resolve(path)));
+          const config = await loadConfig(
+            path === '-' ? process.cwd() : dirname(resolve(path)),
+            pluginRuleIds,
+          );
           const fileStrict = cli.strict || config.strict;
           strict = strict || config.strict;
           maxWarnings ??= config.maxWarnings;
           const rules = { ...config.rules, ...cli.rules };
-          // Captured when --fix would have dropped comments: the rewrite is
-          // skipped for this file, and the finding joins the report below so
-          // the run fails loudly instead of silently writing a commentless file.
-          let fixCommentLoss: Diagnostic | undefined;
 
           let source = path === '-' ? await readStdin() : await readFile(path, 'utf8');
-
-          if (cli.fix && path !== '-') {
-            const preResult = lint(source, { rules });
-            const fixed = applyFixes(source, preResult.diagnostics);
-            if (fixed !== source) {
-              const loss = detectCommentLoss(source, fixed);
-              if (loss !== undefined) {
-                fixCommentLoss = loss;
-              } else {
-                await writeFile(path, fixed, 'utf8');
-                source = fixed;
-              }
-            }
-          }
-
-          let fileResult = lint(source, {
+          const lintOptions = {
             strict: fileStrict,
             rules,
             checkNetwork: cli.checkNetwork,
-            ...(cli.mockFixtures === undefined ? {} : { mockFixtures: cli.mockFixtures }),
             ...(cli.domain ? { domain: cli.domain } : {}),
-            ...otelRuleHook,
-          });
+            ...pluginOptions,
+          };
+          let fileResult = lint(source, lintOptions);
+
+          if ((cli.fix || cli.fixInteractive) && path === '-') {
+            throw new Error(
+              '--fix and --fix-interactive need a file path; there is nowhere to write stdin fixes.',
+            );
+          }
+          if (cli.fixInteractive) {
+            const reviewer = new InteractiveFixReviewer({
+              input: process.stdin,
+              output: process.stdout,
+              color,
+              path,
+            });
+            const review = await reviewer.review(source, fileResult.diagnostics);
+            if (review.aborted) {
+              process.stdout.write('Aborted; no files were changed.\n');
+              return 0;
+            }
+            if (review.changed) {
+              await writeFile(path, review.content, 'utf8');
+              source = review.content;
+              fileResult = lint(source, lintOptions);
+              process.stdout.write(`Applied ${review.approvedHunks.length} hunk(s) to ${path}.\n`);
+            } else if (fileResult.diagnostics.some((diagnostic) => diagnostic.fix !== undefined)) {
+              process.stdout.write(`No hunks applied; ${path} is unchanged.\n`);
+            }
+          } else if (cli.fix) {
+            const fixed = applyFixes(source, fileResult.diagnostics);
+            if (fixed !== source) {
+              await writeFile(path, fixed, 'utf8');
+              source = fixed;
+              fileResult = lint(source, lintOptions);
+            }
+          }
+
+          if (cli.auditSecrets) {
+            const halted = await auditSecretsOrHalt(fileResult.parsed, source, rules);
+            if (halted !== undefined) return halted;
+          }
+
+          if (cli.auditVaultSecrets) {
+            const halted = await auditVaultSecretsOrHalt(path === '-' ? 'stdin' : path, source);
+            if (halted !== undefined) return halted;
+          }
+
+          if (fileResult.parsed) {
+            const extra = await runExtraAudits(
+              cli,
+              fileResult.parsed,
+              fetchImpl,
+              rules,
+              cli.domain,
+            );
+            if (extra.length > 0) {
+              fileResult = finalize(
+                [...fileResult.diagnostics, ...extra],
+                { strict: fileStrict },
+                fileResult.parsed,
+              );
+            }
+          }
 
           if (
             fileResult.parsed &&
-            (cli.checkNetwork || cli.checkContracts || cli.followLinks || cli.domain !== undefined)
+            (cli.checkNetwork ||
+              cli.checkContracts ||
+              cli.auditReentrancy ||
+              cli.auditEvents ||
+              cli.followLinks ||
+              cli.domain !== undefined)
           ) {
             const networkDiagnostics: Diagnostic[] = [];
 
@@ -1122,7 +4806,6 @@ async function main(argv: string[]): Promise<number> {
             // explicit opt-in for a local file.
             if (cli.checkNetwork || cli.domain !== undefined) {
               networkDiagnostics.push(
-                ...(await checkHistoryArchive(fileResult.parsed, fetchImpl, { rules })),
                 ...(await checkSep6(fileResult.parsed, fetchImpl, { rules })),
               );
             }
@@ -1136,389 +4819,43 @@ async function main(argv: string[]): Promise<number> {
                     ? ((fileResult.parsed as Record<string, unknown>).SIGNING_KEY as string)
                     : '';
                 networkDiagnostics.push(
-                  ...(await verifySep10(webAuthEndpoint, signingKey, {
-                    rules,
-                    fetchImpl,
-                    ...(cli.domain === undefined ? {} : { homeDomain: cli.domain }),
-                  })),
                   ...(await checkSep10Replay(signingKey, new URL(webAuthEndpoint).origin, {
                     rules,
                     fetchImpl,
                   })),
+                  ...(await checkSep10ClientDomain(signingKey, webAuthEndpoint, {
+                    rules,
+                    fetchImpl,
+                  })),
                 );
               }
             }
 
-            if (cli.checkNetwork && cli.mockFixtures === undefined) {
-              networkDiagnostics.push(...(await checkSniFallback(fileResult.parsed, { rules })));
-            }
-
-            if (cli.auditSecurity && cli.checkNetwork) {
+            if (cli.auditQuotes && cli.checkNetwork) {
               networkDiagnostics.push(
-                ...(await checkTokenBinding(fileResult.parsed, fetchImpl, {
-                  rules,
-                  ...(cli.domain === undefined ? {} : { domain: cli.domain }),
-                })),
-                ...(await checkSigningKeyRevocation(fileResult.parsed, { rules, fetchImpl })),
-                ...(await checkSigningKeyMultisig(fileResult.parsed, { rules, fetchImpl })),
-                ...(cli.mockFixtures === undefined
-                  ? await auditCaa(fileResult.parsed, {
-                      rules,
-                      ...(cli.domain === undefined ? {} : { domain: cli.domain }),
-                    })
-                  : []),
-                ...(cli.mockFixtures === undefined
-                  ? await checkSubdomainTakeover(fileResult.parsed, { rules })
-                  : []),
-                ...(cli.auditDiversity && cli.mockFixtures === undefined
-                  ? await checkValidatorDiversityFromDocument(fileResult.parsed, { rules })
-                  : []),
-                ...(cli.mockFixtures === undefined
-                  ? await auditOriginExposure(fileResult.parsed, {
-                      rules,
-                      ...(cli.domain === undefined ? {} : { domain: cli.domain }),
-                    })
-                  : []),
-              );
-            }
-
-            if (cli.auditMultisig && cli.checkNetwork) {
-              networkDiagnostics.push(
-                ...(await checkThresholdOptimizer(fileResult.parsed, { rules, fetchImpl })),
-              );
-            }
-
-            if (cli.verifySep6 && cli.checkNetwork) {
-              networkDiagnostics.push(
-                ...(await verifySep6Integration(fileResult.parsed, fetchImpl, { rules })),
-              );
-            }
-
-            if (
-              (cli.verifySep31 || cli.checkNetwork) &&
-              fileResult.parsed?.DIRECT_PAYMENT_SERVER !== undefined
-            ) {
-              if (cli.verifySep31) {
-                networkDiagnostics.push(
-                  ...(await verifySep31(fileResult.parsed, fetchImpl, { rules })),
-                  // Opens a loopback listener for the callback, so hermetic
-                  // fixture runs skip it.
-                  ...(cli.mockFixtures === undefined
-                    ? await verifySep31Webhooks(fileResult.parsed, fetchImpl, { rules })
-                    : []),
-                );
-              }
-              networkDiagnostics.push(
-                ...(await validateSep31KycMatrix(fileResult.parsed, fetchImpl, { rules })),
-              );
-            }
-
-            if (
-              cli.verifySep30 &&
-              cli.checkNetwork &&
-              fileResult.parsed?.RECOVERY_SERVER !== undefined
-            ) {
-              networkDiagnostics.push(
-                ...(await verifySep30(fileResult.parsed, fetchImpl, { rules })),
-                ...(await coordinateSep30Recovery(fileResult.parsed, fetchImpl, { rules })),
-              );
-            }
-
-            if (cli.verifySep8 && cli.checkNetwork) {
-              networkDiagnostics.push(
-                ...(await verifySep8(fileResult.parsed, fetchImpl, { rules })),
-              );
-            }
-
-            if (cli.verifySep8Webhook && cli.checkNetwork) {
-              networkDiagnostics.push(
-                ...(await verifySep8Webhook(fileResult.parsed, fetchImpl, { rules })),
-              );
-            }
-
-            if (cli.verifyIpfs && cli.checkNetwork) {
-              networkDiagnostics.push(
-                ...(await validateIpfsMetadata(fileResult.parsed, fetchImpl, { rules })),
-              );
-            }
-
-            if (cli.verifySep38 && cli.checkNetwork) {
-              networkDiagnostics.push(
-                ...(await verifySep38(fileResult.parsed, fetchImpl, { rules })),
-              );
-            }
-
-            if (cli.auditFees && cli.checkNetwork) {
-              networkDiagnostics.push(
-                ...(await checkCrossSepFees(fileResult.parsed, fetchImpl, { rules })),
-              );
-            }
-
-            if (cli.verifySep24 && cli.checkNetwork) {
-              networkDiagnostics.push(
-                ...(await verifySep24(fileResult.parsed, fetchImpl, { rules })),
-              );
-            }
-
-            if (cli.verifyPostmessage && cli.checkNetwork) {
-              networkDiagnostics.push(
-                ...(await checkSep24PostMessage(fileResult.parsed, fetchImpl, {
-                  rules,
-                  ...(cli.postmessageUrl !== undefined ? { url: cli.postmessageUrl } : {}),
-                })),
-              );
-            }
-
-            if (cli.verifySep12 && cli.checkNetwork) {
-              networkDiagnostics.push(
-                ...(await verifySep12(fileResult.parsed, fetchImpl, { rules })),
-              );
-            }
-
-            if (cli.verifySep12Deletion && cli.checkNetwork) {
-              networkDiagnostics.push(
-                ...(await verifySep12Deletion(fileResult.parsed, fetchImpl, { rules })),
-              );
-            }
-
-            if (cli.verifySep24QuoteLock && cli.checkNetwork) {
-              networkDiagnostics.push(
-                ...(await verifySep24QuoteLock(fileResult.parsed, fetchImpl, { rules })),
-              );
-            }
-
-            if (cli.simulateSep24 && cli.checkNetwork) {
-              networkDiagnostics.push(
-                ...(await simulateSep24Lifecycle(fileResult.parsed, fetchImpl, { rules })),
-              );
-            }
-
-            if (cli.checkNetwork || cli.domain !== undefined) {
-              networkDiagnostics.push(
-                ...(await auditMultiTenantRouting(fileResult.parsed, fetchImpl, {
-                  rules,
-                  ...(cli.domain === undefined ? {} : { domain: cli.domain }),
-                  ...(cli.tenantHosts === undefined ? {} : { tenantHosts: cli.tenantHosts }),
-                })),
-              );
-            }
-
-            if (cli.verifyClawback && cli.checkNetwork) {
-              networkDiagnostics.push(
-                ...(await simulateClawback(fileResult.parsed, fetchImpl, {
-                  rules,
-                  ...(cli.sorobanRpc !== undefined ? { rpcUrl: cli.sorobanRpc } : {}),
-                })),
+                ...(await auditQuoteBinding(fileResult.parsed, fetchImpl, { rules })),
               );
             }
             if (cli.checkNetwork) {
               networkDiagnostics.push(
-                ...(cli.mockFixtures === undefined
-                  ? await auditEmailDns(fileResult.parsed, { rules })
-                  : []),
-                ...(cli.mockFixtures === undefined
-                  ? await auditTlsForwardSecrecy(fileResult.parsed, {
-                      rules,
-                      ...(cli.domain === undefined ? {} : { domain: cli.domain }),
-                    })
-                  : []),
                 ...(await checkHorizon(fileResult.parsed, fetchImpl, { rules })),
                 ...(await checkNetworkAccounts(fileResult.parsed, fetchImpl)),
-                ...(await checkDisplayDecimals(fileResult.parsed, fetchImpl, { rules: cli.rules })),
-                ...(await checkSep3Auth(fileResult.parsed, fetchImpl, { rules: cli.rules })),
-                ...(await checkSep38(fileResult.parsed, fetchImpl, { rules: cli.rules })),
-
                 ...(await checkDisplayDecimals(fileResult.parsed, fetchImpl, { rules })),
                 ...(await checkSep38(fileResult.parsed, fetchImpl, { rules })),
-
                 ...(await checkRegulatedIssuerFlags(fileResult.parsed, fetchImpl, {
                   rules,
                 })),
-                ...(await checkFixedSupplyIssuerLocks(fileResult.parsed, fetchImpl, { rules })),
-                ...(await checkImmutabilityClaims(fileResult.parsed, fetchImpl, { rules })),
-                ...(await simulateTrustlineFreezing(fileResult.parsed, fetchImpl, { rules })),
                 ...(await checkCorsPreflight(fileResult.parsed, fetchImpl, { rules })),
-                // Opens its own sockets, outside the fixture transport.
-                ...(cli.mockFixtures === undefined
-                  ? await checkCertExpiry(fileResult.parsed, { rules })
-                  : []),
-                ...(await checkHsts(fileResult.parsed, fetchImpl, { rules })),
-                // TLS ALPN probe, outside the fixture transport.
-                ...(cli.mockFixtures === undefined
-                  ? await auditHttpVersions(fileResult.parsed, {
-                      rules,
-                      ...(cli.domain === undefined ? {} : { domain: cli.domain }),
-                    })
-                  : []),
-                ...(cli.mockFixtures === undefined
-                  ? await checkPeerPortReachability(fileResult.parsed, { rules })
-                  : []),
-                // DNS + raw IPv6 sockets, outside the fixture transport.
-                ...(cli.checkIpv6 && cli.mockFixtures === undefined
-                  ? await auditIpv6Reachability(fileResult.parsed, {
-                      rules,
-                      ...(cli.domain === undefined ? {} : { domain: cli.domain }),
-                    })
-                  : []),
-                ...(cli.auditRouting && cli.mockFixtures === undefined
-                  ? await auditBgpRoutes(fileResult.parsed, {
-                      rules,
-                      ...(cli.domain === undefined ? {} : { domain: cli.domain }),
-                      fetchImpl,
-                      expectedAsns: cli.expectedAsns,
-                    })
-                  : []),
-                ...(cli.verifyDirectorySync
-                  ? await validateAnchorDiscovery(fileResult.parsed, {
-                      rules,
-                      fetchImpl,
-                      ...(cli.domain === undefined ? {} : { domain: cli.domain }),
-                      ...(cli.directoryFeeds === undefined
-                        ? {}
-                        : {
-                            directories: cli.directoryFeeds.map((url) => ({ name: url, url })),
-                          }),
-                    })
-                  : []),
                 ...(await checkHistoryPublish(fileResult.parsed, fetchImpl, { rules })),
-                ...(await checkArchiveDiff(fileResult.parsed, fetchImpl, { rules })),
-                ...(await checkMpcGovernance(fileResult.parsed, { rules, fetchImpl })),
-                ...(await checkKeyRotation(fileResult.parsed, {
-                  rules,
-                  fetchImpl,
-                  ...(cli.domain === undefined ? {} : { domain: cli.domain }),
-                })),
-                ...(cli.auditReserves
-                  ? await checkProofOfReserve(fileResult.parsed, fetchImpl, {
-                      rules,
-                      ...(cli.evmRpc === undefined ? {} : { evmRpcUrl: cli.evmRpc }),
-                    })
-                  : []),
-                ...(cli.verifyBuckets
-                  ? await checkBucketIntegrity(fileResult.parsed, fetchImpl, { rules })
-                  : []),
-                ...(cli.verifyBuckets
-                  ? await checkBucketStreams(fileResult.parsed, fetchImpl, { rules })
-                  : []),
-                ...(cli.verifyHistoryGaps
-                  ? await checkHistoryGaps(fileResult.parsed, fetchImpl, { rules })
-                  : []),
-                ...(cli.crawlHistory
-                  ? await checkHistoryChain(fileResult.parsed, fetchImpl, { rules })
-                  : []),
-                ...(cli.auditQuorum || cli.auditSecurity
-                  ? await auditQuorumSets(fileResult.parsed, fetchImpl, { rules })
-                  : []),
-                ...(cli.auditQuorum
-                  ? await checkSplitBrain(fileResult.parsed, fetchImpl, { rules })
-                  : []),
-                ...(cli.auditQuorum
-                  ? await checkByzantineResilience(fileResult.parsed, fetchImpl, { rules })
-                  : []),
-                ...(await checkValidatorTelemetry(fileResult.parsed, fetchImpl, { rules })),
                 ...(cli.verifyDnssec
                   ? await checkDnsIntegrity(fileResult.parsed, fetchImpl, {
                       rules,
                       ...(cli.domain === undefined ? {} : { domain: cli.domain }),
                     })
                   : []),
-                ...(cli.verifyDnssecChain
-                  ? await verifyDnssecChain(fileResult.parsed, {
-                      rules,
-                      fetchImpl,
-                      ...(cli.domain === undefined ? {} : { domain: cli.domain }),
-                    })
-                  : []),
-                // Offline signer/threshold analysis (see the domain path above).
-                ...checkSignatureStateMachineFromDocument(fileResult.parsed, { rules }),
-                ...(cli.mockFixtures === undefined
-                  ? await checkRateLimitResilience({
-                      rules,
-                      horizonUrl: horizonUrlFor(
-                        typeof fileResult.parsed.NETWORK_PASSPHRASE === 'string'
-                          ? fileResult.parsed.NETWORK_PASSPHRASE
-                          : undefined,
-                      ),
-                      fetchImpl,
-                    })
-                  : []),
                 ...(cli.crawlPeers && cli.mockFixtures === undefined
                   ? await checkOverlayPeers(fileResult.parsed, { rules })
                   : []),
-                ...(cli.crawlTopology && cli.mockFixtures === undefined
-                  ? await checkOverlayTopology(fileResult.parsed, { rules })
-                  : []),
-                ...(cli.auditDos && cli.mockFixtures === undefined
-                  ? await checkOverlayDos(fileResult.parsed, { rules })
-                  : []),
-                ...(cli.mockFixtures === undefined
-                  ? await checkValidatorDnsDiscovery(fileResult.parsed, { rules })
-                  : []),
-                ...(await auditTomlContractEnvMeta(fileResult.parsed, fetchImpl, {
-                  rules,
-                  ...(cli.sorobanRpc !== undefined ? { rpcUrl: cli.sorobanRpc } : {}),
-                })),
-                ...(cli.checkParity
-                  ? await auditTomlContractParity(fileResult.parsed, fetchImpl, { rules })
-                  : []),
-                ...(await auditTomlContractEvents(fileResult.parsed, fetchImpl, {
-                  rules,
-                  ...(cli.sorobanRpc !== undefined ? { rpcUrl: cli.sorobanRpc } : {}),
-                })),
-                ...(await auditTomlContractAdmins(fileResult.parsed, fetchImpl, {
-                  rules,
-                  ...(cli.sorobanRpc !== undefined ? { rpcUrl: cli.sorobanRpc } : {}),
-                })),
-                ...(await auditTomlContractAuth(fileResult.parsed, fetchImpl, {
-                  rules,
-                  ...(cli.sorobanRpc !== undefined ? { rpcUrl: cli.sorobanRpc } : {}),
-                })),
-                ...(cli.simulateSoroban
-                  ? await auditTomlContractSimulation(fileResult.parsed, fetchImpl, {
-                      rules,
-                      ...(cli.sorobanRpc !== undefined ? { rpcUrl: cli.sorobanRpc } : {}),
-                    })
-                  : []),
-                ...(cli.sorobanRentAudit
-                  ? await auditTomlStorageFootprint(fileResult.parsed, fetchImpl, {
-                      rules,
-                      ...(cli.sorobanRpc !== undefined ? { rpcUrl: cli.sorobanRpc } : {}),
-                    })
-                  : []),
-                ...(cli.sorobanInstanceStorageAudit
-                  ? await auditTomlInstanceStorage(fileResult.parsed, fetchImpl, {
-                      rules,
-                      ...(cli.sorobanRpc !== undefined ? { rpcUrl: cli.sorobanRpc } : {}),
-                    })
-                  : []),
-                ...(await checkNetworkConsistency(fileResult.parsed, fetchImpl, { rules })),
-                // Dials each peer directly, outside the fixture transport.
-                ...(cli.verifyOverlay && cli.mockFixtures === undefined
-                  ? await checkOverlayHandshake(fileResult.parsed, { rules })
-                  : []),
-                ...(cli.verifyOverlay && cli.mockFixtures === undefined
-                  ? await checkOverlayCipher(fileResult.parsed, { rules })
-                  : []),
-                // SDEX corridors, history archives, and bridge reserves all
-                // target the network the file declares.
-                ...(await checkCorridorRouting(fileResult.parsed, fetchImpl, {
-                  rules,
-                  horizonUrl: horizonUrlFor(
-                    typeof fileResult.parsed.NETWORK_PASSPHRASE === 'string'
-                      ? fileResult.parsed.NETWORK_PASSPHRASE
-                      : undefined,
-                  ),
-                })),
-                ...(await checkHistoryArchives(fileResult.parsed, fetchImpl, { rules })),
-                ...(await checkBridgeReserves(fileResult.parsed, fetchImpl, {
-                  rules,
-                  horizonUrl: horizonUrlFor(
-                    typeof fileResult.parsed.NETWORK_PASSPHRASE === 'string'
-                      ? fileResult.parsed.NETWORK_PASSPHRASE
-                      : undefined,
-                  ),
-                  ...(cli.evmRpc !== undefined ? { evmRpcUrl: cli.evmRpc } : {}),
-                })),
               );
             }
 
@@ -1528,16 +4865,14 @@ async function main(argv: string[]): Promise<number> {
                   rules,
                   fetchImpl,
                 })),
-              );
-            }
-
-            if (cli.checkNetwork && fileResult.parsed) {
-              // Audit on-chain account data entries for SIGNING_KEY and ACCOUNTS
-              const tomlSource = path === '-' ? await readStdin() : await readFile(path, 'utf8');
-              networkDiagnostics.push(
-                ...(await auditTomlAccountData(fileResult.parsed, tomlSource, fetchImpl, {
+                ...(await checkContracts(fileResult.parsed, fetchImpl, {
                   rules,
-                  domain: cli.domain,
+                  ...(cli.auditReentrancy ? { auditReentrancy: true } : {}),
+                  ...(cli.sorobanRpc !== undefined ? { rpcUrl: cli.sorobanRpc } : {}),
+                })),
+                ...(await auditTomlAuthTree(fileResult.parsed, fetchImpl, {
+                  rules,
+                  ...(cli.sorobanRpc !== undefined ? { rpcUrl: cli.sorobanRpc } : {}),
                 })),
               );
             }
@@ -1546,30 +4881,35 @@ async function main(argv: string[]): Promise<number> {
               networkDiagnostics.push(
                 ...(await followTomlPointers(
                   fileResult.parsed,
-                  { strict: fileStrict, rules, domain: cli.domain },
+                  { strict: fileStrict, rules, domain: cli.domain, ...pluginOptions },
                   fetchImpl,
                 )),
               );
             }
 
             if (cli.checkContracts) {
-              const audit = await checkContractErrorCatalogues(fileResult.parsed, fetchImpl, {
-                rules,
-                ...(cli.sorobanRpc !== undefined ? { rpcUrl: cli.sorobanRpc } : {}),
-              });
-              catalogues.push(...audit.catalogues);
-
               networkDiagnostics.push(
                 ...(await checkContracts(fileResult.parsed, fetchImpl, {
                   rules,
+                  ...(cli.auditReentrancy ? { auditReentrancy: true } : {}),
                   ...(cli.sorobanRpc !== undefined ? { rpcUrl: cli.sorobanRpc } : {}),
                 })),
-                ...audit.diagnostics,
-                ...(await checkContractDependencies(fileResult.parsed, fetchImpl, {
+              );
+            }
+
+            if (cli.auditReentrancy && !cli.checkNetwork && !cli.checkContracts) {
+              networkDiagnostics.push(
+                ...(await checkContracts(fileResult.parsed, fetchImpl, {
                   rules,
+                  auditReentrancy: true,
                   ...(cli.sorobanRpc !== undefined ? { rpcUrl: cli.sorobanRpc } : {}),
                 })),
-                ...(await checkContractMetadata(fileResult.parsed, fetchImpl, {
+              );
+            }
+
+            if (cli.auditEvents) {
+              networkDiagnostics.push(
+                ...(await auditTomlEvents(fileResult.parsed, fetchImpl, {
                   rules,
                   ...(cli.sorobanRpc !== undefined ? { rpcUrl: cli.sorobanRpc } : {}),
                 })),
@@ -1585,83 +4925,19 @@ async function main(argv: string[]): Promise<number> {
             }
           }
 
-          if (fixCommentLoss !== undefined) {
-            fileResult = finalize(
-              [...fileResult.diagnostics, fixCommentLoss],
-              { strict: fileStrict },
-              fileResult.parsed,
-            );
-          }
-
           results.push({
             name: path === '-' ? 'stdin' : path,
             result: fileResult,
+            source,
           });
-          if (path !== '-') {
-            reviewSources.push({
-              filename: path,
-              source,
-              diagnostics: fileResult.diagnostics,
-            });
-          }
         }
       }
     } catch (error) {
       process.stderr.write(`${message(error)}\n`);
       return 2;
-    }
-
-    // Federation codemod: preview the unified diff, and only touch the file
-    // when the caller asked for it with --write.
-    if (cli.migrateFederation) {
-      const paths = cli.paths.length > 0 ? cli.paths : [DEFAULT_PATH];
-      for (const path of paths) {
-        const filePath = path === '-' ? DEFAULT_PATH : path;
-        try {
-          const source = await readFile(filePath, 'utf8');
-          const upgrade = await upgradeFederationDeclaration(source, {
-            checkNetwork: cli.checkNetwork,
-            fetchImpl,
-            filePath,
-            rules: cli.rules,
-          });
-          process.stdout.write(upgrade.diff);
-          for (const diag of upgrade.diagnostics) {
-            process.stderr.write(`${diag.rule}: ${diag.message}\n`);
-          }
-          if (cli.write && upgrade.changed) {
-            await writeFile(filePath, upgrade.source, 'utf8');
-          }
-        } catch (error) {
-          process.stderr.write(`Federation migration failed for ${filePath}: ${message(error)}\n`);
-        }
-      }
-    }
-
-    // Code migration: run before reporting
-    if (cli.migrate) {
-      const target = cli.migrate as MigrationTarget;
-      const paths = cli.paths.length > 0 ? cli.paths : [DEFAULT_PATH];
-      for (const path of paths) {
-        const filePath = path === '-' ? DEFAULT_PATH : path;
-        try {
-          const source = await readFile(filePath, 'utf8');
-          const { diagnostics: migrationDiagnostics, result: migrationResult } = await runMigration(
-            source,
-            target,
-            fetchImpl,
-          );
-          if (!cli.dryRun && migrationResult.applied) {
-            await writeFile(filePath, migrationResult.source);
-          }
-          const diffOutput = await dryRunMigration(source, target, fetchImpl, filePath);
-          process.stdout.write(diffOutput);
-          for (const diag of migrationDiagnostics) {
-            process.stderr.write(`${diag.rule}: ${diag.message}\n`);
-          }
-        } catch (error) {
-          process.stderr.write(`Migration failed for ${filePath}: ${(error as Error).message}\n`);
-        }
+    } finally {
+      if (harRecorder && cli.recordHar !== undefined) {
+        await harRecorder.saveToFile(cli.recordHar);
       }
     }
 
@@ -1699,25 +4975,6 @@ async function main(argv: string[]): Promise<number> {
       }
     }
 
-    if (cli.generateJsonLd !== undefined) {
-      if (firstResult?.parsed === undefined) {
-        process.stderr.write('Cannot generate JSON-LD: the TOML was not parsed successfully.\n');
-      } else {
-        const document = generateJsonLd(firstResult.parsed);
-        const validation = validateJsonLd(document);
-        if (!validation.valid) {
-          process.stderr.write(`JSON-LD validation failed:\n${validation.errors.join('\n')}\n`);
-          return 2;
-        }
-        const output = formatJsonLd(document);
-        if (cli.generateJsonLd === '-') {
-          process.stdout.write(output);
-        } else {
-          await writeFile(cli.generateJsonLd, output);
-        }
-      }
-    }
-
     if (cli.graph && firstResult?.parsed) {
       const diagram = generateDiagram(firstResult.parsed, {
         format: cli.graph,
@@ -1726,27 +4983,6 @@ async function main(argv: string[]): Promise<number> {
         colorByProtocol: cli.graphColorByProtocol,
       });
       process.stdout.write(diagram + '\n');
-    }
-
-    if (cli.graphQuorum !== undefined && firstResult?.parsed) {
-      const diagram = await generateQuorumGraph(firstResult.parsed, {
-        format: cli.graphQuorum,
-        fetchImpl,
-      });
-      process.stdout.write(diagram);
-    }
-
-    if (cli.contractGraph !== undefined && firstResult?.parsed) {
-      const graph = await graphForDocument(firstResult.parsed, fetchImpl, {
-        ...(cli.sorobanRpc !== undefined ? { rpcUrl: cli.sorobanRpc } : {}),
-      });
-      if (graph === undefined) {
-        process.stderr.write(
-          '--contract-graph needs a declared Soroban contract and a network with a known RPC URL.\n',
-        );
-      } else {
-        process.stdout.write(renderDependencyGraph(graph, cli.contractGraph));
-      }
     }
 
     // Evaluate enterprise policy
@@ -1761,12 +4997,9 @@ async function main(argv: string[]): Promise<number> {
       const source = sourcePath === '-' ? await readStdin() : await readFile(sourcePath, 'utf8');
       const policyDiagnostics = evaluatePolicy(policy, firstResult.parsed, source);
 
-      // Convert policy diagnostics to standard diagnostics. A policy rule id
-      // is namespaced under `policy/`, but the engine also emits built-in ids
-      // (`security/redos-vulnerable-regex`) for a matcher it refused to run;
-      // those are already namespaced and must keep the id `--off` expects.
+      // Convert policy diagnostics to standard diagnostics
       const convertedDiagnostics: Diagnostic[] = policyDiagnostics.map((pd) => ({
-        rule: pd.rule.includes('/') ? pd.rule : `policy/${pd.rule}`,
+        rule: `policy/${pd.rule}`,
         severity: pd.severity,
         category: 'policy',
         message: pd.message,
@@ -1795,70 +5028,39 @@ async function main(argv: string[]): Promise<number> {
 
     // A dashboard written into a pipe or a file would corrupt the output it is
     // meant to replace, so anything that is not a terminal keeps the text report.
-    // Readiness renders its own report too, so the dashboard steps aside for it.
-    const dashboard =
-      cli.interactive === true &&
-      cli.readiness !== true &&
-      !cli.count &&
-      supportsDashboard(process.stdout);
+    const dashboard = cli.interactive === true && supportsDashboard(process.stdout);
 
-    // A generator writing its document to stdout replaces the lint report;
-    // appending the two would produce an unparseable stream for both.
-    const emitsOnlyDocument = cli.exportApConfig === true || cli.generateJsonLd === '-';
-
-    if (!emitsOnlyDocument && dashboard) {
+    if (!cli.exportApConfig && dashboard) {
       await runDashboard(
         results,
         { stdin: process.stdin, stdout: process.stdout },
         { color, ...(cli.quiet ? { filter: 'error' as const } : {}) },
       );
-    } else if (!emitsOnlyDocument) {
-      // `--silent-success` follows the Unix "silence is golden" contract: a run
-      // with no diagnostics writes nothing at all, so a hook or a script only
-      // has to look at the exit code. The moment there is a diagnostic the
-      // normal report comes back, so nothing a reader needs is ever hidden.
-      const totalDiagnostics = results.reduce(
-        (sum, { result }) => sum + result.diagnostics.length,
-        0,
-      );
-      const silent = cli.silentSuccess === true && totalDiagnostics === 0;
-
-      if (!silent && cli.count) {
-        process.stdout.write(formatCount(results, { color }));
-      } else if (!silent) {
-        for (const { name, result } of results) {
-          if (cli.readiness) {
-            process.stdout.write(renderReadiness(result, name, cli, color));
-            continue;
-          }
-
-          const filtered = cli.quiet
-            ? { ...result, diagnostics: result.diagnostics.filter((d) => d.severity === 'error') }
-            : result;
-
-          // Under --quiet a file whose only findings are warnings has nothing
-          // left to print. --silent-success skips those files too, while the
-          // files that do have something to read still report as usual.
-          if (cli.silentSuccess && filtered.diagnostics.length === 0) continue;
-
-          process.stdout.write(render(filtered, name, cli, color));
+    } else if (!cli.exportApConfig) {
+      const quietened = (result: LintResult): LintResult =>
+        cli.quiet
+          ? { ...result, diagnostics: result.diagnostics.filter((d) => d.severity === 'error') }
+          : result;
+      if (cli.format === 'csv') {
+        // One header and every file's rows, so the output is a single table.
+        process.stdout.write(
+          renderCsv(
+            results.map(({ name, result }) => ({ name, result: quietened(result) })),
+            cli,
+          ),
+        );
+      } else {
+        for (const { name, result, source } of results) {
+          process.stdout.write(render(quietened(result), name, cli, color, source));
         }
+      }
 
-        // One line closing a multi-file run, so a CI log answers "did the whole
-        // set pass?" without anyone counting per-file blocks. Only the text
-        // reporter gets it: appending prose to JSON, SARIF, or XML would break the
-        // parsers those formats exist for. `summary` needs no such line — it is
-        // already one line per file.
-        if (results.length > 1 && cli.format === 'text') {
-          process.stdout.write(formatRunSummary(results, { color }));
-        }
-
-        // The contracts' own error catalogues, printed beside the findings that
-        // mention them. Only the text reporter: a matrix is for a human reading
-        // CI output, and appending prose to JSON or SARIF breaks those formats.
-        if (cli.format === 'text' && cli.showHelp && catalogues.length > 0) {
-          process.stdout.write(formatContractErrorCatalogues(catalogues, { helpUrls: true }));
-        }
+      // One line closing a multi-file run, so a CI log answers "did the whole
+      // set pass?" without anyone counting per-file blocks. Only the text
+      // reporter gets it: appending prose to JSON, SARIF, or XML would break the
+      // parsers those formats exist for.
+      if (results.length > 1 && cli.format === 'text') {
+        process.stdout.write(formatSummary(results, { color }));
       }
     }
 
@@ -1880,15 +5082,6 @@ async function main(argv: string[]): Promise<number> {
       }
     }
 
-    if (cli.reportPrReview) {
-      const review = await submitPullRequestReview(reviewSources, { fetchImpl });
-      if (!review.ok) {
-        process.stderr.write(
-          `Warning: GitHub PR review was not posted${review.reason ? `: ${review.reason}` : ''}\n`,
-        );
-      }
-    }
-
     let healthCheckFailed = false;
     if (cli.healthCheck) {
       for (const { result } of results) {
@@ -1902,75 +5095,11 @@ async function main(argv: string[]): Promise<number> {
       }
     }
 
-    // Quorum summary table — printed when --audit-quorum (or --audit-security)
-    // is active and at least one result has a parsed document. Uses the text
-    // format only; appending prose to JSON / SARIF would break those parsers.
-    if ((cli.auditQuorum || cli.auditSecurity) && cli.format === 'text') {
-      for (const { result } of results) {
-        if (!result.parsed) continue;
-        const bftResults = await simulateQuorumBft(
-          result.parsed as Record<string, unknown>,
-          fetchImpl,
-        );
-        if (bftResults.length === 0) continue;
-        const intersectionSafe = !result.diagnostics.some(
-          (d) => d.rule === 'validators/quorum-intersection-failure',
-        );
-        process.stdout.write(formatQuorumSummaryTable(bftResults, intersectionSafe));
-      }
-    }
-
-    const lintPassed = verdict(results, { strict, failOn: cli.failOn, maxWarnings });
-    if (cli.exportAnchorTests && results.length > 0) {
-      const firstResult = results[0]!.result;
-      if (firstResult.parsed) {
-        const configObj = generateAnchorTestsConfig(
-          firstResult.parsed as Record<string, unknown>,
-          cli.domain,
-        );
-        const outJson = JSON.stringify(configObj, null, 2) + '\n';
-        if (cli.exportAnchorTests === '-') {
-          process.stdout.write(outJson);
-        } else {
-          await writeFile(cli.exportAnchorTests, outJson, 'utf8');
-        }
-      } else {
-        process.stderr.write('Cannot export anchor tests: TOML was not parsed successfully.\n');
-      }
-    }
-
-    // OTLP export, last: the collector should see the run as the user saw it,
-    // counts included. Like the webhooks above, a failed export is a warning on
-    // stderr and never a changed exit code — an observability endpoint being
-    // down must not fail a build over a file that is fine.
-    if (otel !== undefined && otelTracer !== undefined) {
-      otelTracer.endRun();
-      const metrics: OtelMetric[] = [];
-      for (const { name, result } of results) {
-        metrics.push(...severityMetrics(result, name));
-      }
-      const duration = durationMetric(otelTracer);
-      if (duration !== undefined) metrics.push(duration);
-      for (const outcome of await otel.exportRun(otelTracer, metrics)) {
-        if (outcome.ok) continue;
-        process.stderr.write(
-          `Warning: OTLP ${outcome.signal} export to ${outcome.url} failed${
-            outcome.error === undefined ? '' : `: ${outcome.error}`
-          }\n`,
-        );
-      }
-    }
-
+    const lintPassed = verdict(results, { strict, maxWarnings });
     return lintPassed && !healthCheckFailed ? 0 : 1;
   };
 
   const paths = cli.paths.length > 0 ? cli.paths : [DEFAULT_PATH];
-  if (cli.serveMock !== undefined) {
-    return serveMock(paths[0] as string, cli.serveMock);
-  }
-  if (cli.monitor || cli.serveMetrics !== undefined) {
-    return runMonitorDaemon(cli, paths);
-  }
   if (cli.watch) {
     return watchFiles(cli.domain ? [] : paths, cli, color, runLint);
   }
@@ -2008,157 +5137,137 @@ async function expandInputs(inputs: string[]): Promise<string[]> {
 }
 
 /**
- * `--format-file` mode: rewrite each file in place and report what happened.
+ * `test-kms-signer`: signs an envelope through a cloud HSM and verifies the
+ * result as a Stellar signature plus a Horizon quorum member.
  *
- * A file that does not parse is never written to — the whole point of the
- * round-trip guarantee is that a broken or half-saved file survives a
- * formatting hook untouched — and it exits 2, the CLI's I/O failure code.
+ * Exit codes follow the linter's convention: 0 verified, 1 a failed check or
+ * KMS denial, 2 bad usage.
  */
-async function formatFiles(cli: Cli): Promise<number> {
-  if (cli.domain) {
-    process.stderr.write(
-      '--format-file rewrites local files, so it cannot be combined with --domain.\n',
+async function runKmsSignerCommand(argv: string[]): Promise<number> {
+  let keyId: string | undefined;
+  let envelope: string | undefined;
+  let networkPassphrase: string | undefined;
+  let horizonUrl: string | undefined;
+  let accountId: string | undefined;
+  let signerKey: string | undefined;
+  let threshold: KmsThresholdLevel | undefined;
+  let skipQuorumCheck = false;
+  let verifySignature = true;
+  let json = false;
+  let mockFixtures: string | undefined;
+
+  for (let i = 0; i < argv.length; i++) {
+    const arg = argv[i] as string;
+    switch (arg) {
+      case '-h':
+      case '--help':
+        process.stdout.write(USAGE);
+        return 0;
+      case '--key-id':
+      case '--key':
+        keyId = requireValue(argv, ++i, arg);
+        break;
+      case '--envelope':
+        envelope = requireValue(argv, ++i, arg);
+        break;
+      case '--network':
+      case '--network-passphrase':
+        networkPassphrase = requireValue(argv, ++i, arg);
+        break;
+      case '--horizon':
+        horizonUrl = requireValue(argv, ++i, arg);
+        break;
+      case '--account':
+        accountId = requireValue(argv, ++i, arg);
+        break;
+      case '--signer-key':
+        signerKey = requireValue(argv, ++i, arg);
+        break;
+      case '--threshold': {
+        const value = requireValue(argv, ++i, arg);
+        if (value !== 'low' && value !== 'medium' && value !== 'high') {
+          throw new KmsError('invalid-arguments', '--threshold expects low, medium, or high');
+        }
+        threshold = value;
+        break;
+      }
+      case '--no-quorum':
+        skipQuorumCheck = true;
+        break;
+      case '--no-verify':
+        verifySignature = false;
+        break;
+      case '--mock-fixtures':
+        mockFixtures = requireValue(argv, ++i, arg);
+        break;
+      case '--json':
+        json = true;
+        break;
+      default:
+        throw new KmsError('invalid-arguments', `Unknown option "${arg}" for test-kms-signer`);
+    }
+  }
+
+  if (keyId === undefined || envelope === undefined) {
+    throw new KmsError(
+      'invalid-arguments',
+      'test-kms-signer requires --key-id <arn> and --envelope <xdr>',
     );
-    return 2;
   }
 
-  const paths = cli.paths.length > 0 ? cli.paths : [DEFAULT_PATH];
-  let failed = false;
+  const fetchImpl = mockFixtures !== undefined ? createFixtureFetch(mockFixtures) : fetch;
 
-  for (const path of paths) {
-    try {
-      const source = path === '-' ? await readStdin() : await readFile(path, 'utf8');
-      const result = formatToml(source);
-
-      if (!result.ok) {
-        process.stderr.write(formatFailure(path === '-' ? 'stdin' : path, result));
-        failed = true;
-        continue;
-      }
-
-      if (path === '-') {
-        process.stdout.write(result.output);
-        continue;
-      }
-
-      if (result.changed) await writeFile(path, result.output, 'utf8');
-      process.stdout.write(`${result.changed ? 'Formatted' : 'Unchanged'} ${path}\n`);
-    } catch (error) {
-      process.stderr.write(`${message(error)}\n`);
-      failed = true;
-    }
+  let report;
+  try {
+    report = await runCloudKmsSignerCheck({
+      keyId,
+      envelope,
+      ...(networkPassphrase !== undefined ? { networkPassphrase } : {}),
+      ...(horizonUrl !== undefined ? { horizonUrl } : {}),
+      ...(accountId !== undefined ? { accountId } : {}),
+      ...(signerKey !== undefined ? { signerKey } : {}),
+      ...(threshold !== undefined ? { threshold } : {}),
+      skipQuorumCheck,
+      verifySignature,
+      fetchImpl,
+    });
+  } catch (error) {
+    if (error instanceof KmsError && isKmsUsageError(error.code)) throw error;
+    const detail = error instanceof KmsError ? `${error.code}: ${error.message}` : message(error);
+    process.stderr.write(`Cloud KMS signer check failed: ${detail}\n`);
+    return 1;
   }
 
-  return failed ? 2 : 0;
+  process.stdout.write(
+    json ? `${JSON.stringify(report, null, 2)}\n` : formatKmsSignerReport(report),
+  );
+  return report.ok ? 0 : 1;
 }
 
-/**
- * `--format-style [2|4|tabs]`: rewrite each file's indentation into one style,
- * leaving everything else (comments, ordering, quoting, string contents)
- * byte-for-byte intact. Invalid TOML is reported and left alone, mirroring
- * `--format-file`. With `--dry-run` the unified diff is printed and nothing is
- * written, and `-` streams the normalised document to stdout.
- */
-async function formatStyleFiles(cli: Cli): Promise<number> {
-  if (cli.domain) {
-    process.stderr.write(
-      '--format-style rewrites local files, so it cannot be combined with --domain.\n',
-    );
-    return 2;
-  }
-
-  const style = cli.formatStyle as IndentStyle;
-  const paths = cli.paths.length > 0 ? cli.paths : [DEFAULT_PATH];
-  let failed = false;
-
-  for (const path of paths) {
-    try {
-      const source = path === '-' ? await readStdin() : await readFile(path, 'utf8');
-
-      // Refuse to touch a file whose indentation cannot be interpreted, so a
-      // broken file never gets a half-applied rewrite. `parseCst` is tolerant
-      // but reports errors; a first error means "do not rewrite".
-      const parsed = parseCst(source);
-      if (parsed.errors.length > 0) {
-        const error = parsed.errors[0]!;
-        process.stderr.write(
-          `${path === '-' ? 'stdin' : path}:${error.line}:${error.column}: ${error.message}\n`,
-        );
-        failed = true;
-        continue;
-      }
-
-      const { output, changed } = normalizeIndentation(source, style);
-
-      if (path === '-') {
-        process.stdout.write(output);
-        continue;
-      }
-
-      if (cli.dryRun) {
-        if (changed) process.stdout.write(generateDiff(source, output, path));
-        continue;
-      }
-
-      if (changed) await writeFile(path, output, 'utf8');
-      process.stdout.write(`${changed ? 'Reindented' : 'Unchanged'} ${path}\n`);
-    } catch (error) {
-      process.stderr.write(`${message(error)}\n`);
-      failed = true;
-    }
-  }
-
-  return failed ? 2 : 0;
+/** Problems that mean the invocation was wrong, not that the key refused. */
+function isKmsUsageError(code: string): boolean {
+  return (
+    code === 'invalid-arguments' ||
+    code === 'invalid-envelope' ||
+    code === 'unsupported-key-id' ||
+    code === 'invalid-public-key'
+  );
 }
 
-async function printSemanticHashes(cli: Cli): Promise<number> {
-  if (cli.domain && cli.paths.length === 0) {
-    process.stderr.write('--semantic-hash hashes local files; pass a path or - for stdin.\n');
-    return 2;
-  }
-
-  const paths = cli.paths.length > 0 ? cli.paths : [DEFAULT_PATH];
-  const results: { file: string; hash: string; canonical: string }[] = [];
-  let failed = false;
-
-  for (const path of paths) {
-    const name = path === '-' ? 'stdin' : path;
-    try {
-      const source = path === '-' ? await readStdin() : await readFile(path, 'utf8');
-      const result = semanticHash(source);
-      if (!result.ok) {
-        const at =
-          result.line === undefined ? '' : ` at line ${result.line}, column ${result.column ?? 1}`;
-        process.stderr.write(`${name}${at}: ${result.error}\n`);
-        failed = true;
-        continue;
-      }
-      results.push({ file: name, hash: result.hash, canonical: result.canonical });
-      if (cli.format !== 'json') process.stdout.write(`${result.hash}  ${name}\n`);
-    } catch (error) {
-      process.stderr.write(`${message(error)}\n`);
-      failed = true;
-    }
-  }
-
-  if (cli.format === 'json') process.stdout.write(`${JSON.stringify(results, null, 2)}\n`);
-  return failed ? 2 : 0;
-}
-
-function formatFailure(name: string, result: Extract<FormatResult, { ok: false }>): string {
-  const at =
-    result.line === undefined ? '' : ` at line ${result.line}, column ${result.column ?? 1}`;
-  return `${name}${at}: ${result.error}\n`;
-}
-
-function render(result: LintResult, name: string, cli: Cli, color: boolean): string {
+function render(
+  result: LintResult,
+  name: string,
+  cli: Cli,
+  color: boolean,
+  source?: string,
+): string {
   switch (cli.format) {
     case 'json':
       return formatJson(result, name);
     case 'ndjson':
       return formatNdjson(result, name);
     case 'sarif':
-      return formatSarif(result, name, VERSION);
+      return formatSarif(result, name, VERSION, source);
     case 'github':
       return formatGithub(result, name);
     case 'junit':
@@ -2169,10 +5278,45 @@ function render(result: LintResult, name: string, cli: Cli, color: boolean): str
       return formatCheckstyle(result, name, VERSION);
     case 'markdown':
       return formatMarkdown(result, name);
-    case 'pr-comment':
-      return formatPrComment(result, { filename: name });
-    case 'sonar':
-      return formatSonar(result, name);
+    case 'unix':
+      return formatUnixErrorformat(result, name);
+    case 'table-json':
+      return formatTableJson(result, name);
+    case 'syslog':
+      return formatSyslog(result, name, { domain: cli.domain });
+    case 'journald':
+      return formatJournald(result, name, { domain: cli.domain });
+    case 'columnar': {
+      const exporter = new ColumnarAnalyticsExporter();
+      let parsedDoc: Record<string, unknown> | undefined;
+      if (source) {
+        try {
+          parsedDoc = parseToml(source) as Record<string, unknown>;
+        } catch {
+          parsedDoc = undefined;
+        }
+      }
+      const arrow = exporter.exportArrowJson([
+        {
+          runId: `${Date.now()}`,
+          domain: cli.domain ?? name,
+          file: name,
+          result,
+          parsed: parsedDoc,
+        },
+      ]);
+      return `${JSON.stringify(arrow, null, 2)}\n`;
+    }
+    case 'csv':
+      return renderCsv([{ name, result }], cli);
+    case 'template': {
+      const template = cli.template as ReportTemplate;
+      return renderReportTemplate(template.source, result, name, {
+        version: VERSION,
+        ...(cli.domain !== undefined ? { domain: cli.domain } : {}),
+        ...(template.escape !== undefined ? { escape: template.escape } : {}),
+      });
+    }
     case 'text':
       return formatText(result, {
         filename: name,
@@ -2181,79 +5325,92 @@ function render(result: LintResult, name: string, cli: Cli, color: boolean): str
         showSuggestions: !cli.noSuggestions,
         errorsOnly: cli.quiet,
       });
-    case 'summary':
-      return formatSummary(result, name, { color });
+    case 'syslog':
+      return formatDiagnosticsForSyslog(result, name).join('\n');
+    case 'journald':
+      return formatDiagnosticsForJournald(result, name).join('\n');
   }
-}
-
-/** Formats the wallet listing readiness report, in text or JSON. */
-function renderReadiness(result: LintResult, name: string, cli: Cli, color: boolean): string {
-  const report = calculateReadiness(result);
-  return cli.format === 'json'
-    ? formatReadinessJson(report, name)
-    : formatReadiness(report, { filename: name, color });
 }
 
 /** Combines per-file verdicts, including the `--max-warnings` threshold. */
 function verdict(
   results: { result: LintResult }[],
-  options: { strict: boolean; failOn?: Severity; maxWarnings?: number },
+  options: { strict: boolean; maxWarnings?: number },
 ): boolean {
   const totals = results.reduce(
     (acc, { result }) => {
       acc.error += result.counts.error;
       acc.warning += result.counts.warning;
-      acc.info += result.counts.info;
       return acc;
     },
-    { error: 0, warning: 0, info: 0 },
+    { error: 0, warning: 0 },
   );
 
-  // `--fail-on` names the threshold explicitly, so it wins over `--strict`'s
-  // implicit one; without either, only errors fail the run. The threshold is
-  // the least severe diagnostic that still fails CI — everything ranked at or
-  // above it does.
-  const threshold = options.failOn ?? (options.strict ? 'warning' : 'error');
-
   if (totals.error > 0) return false;
-  if (threshold !== 'error' && totals.warning > 0) return false;
-  if (threshold === 'info' && totals.info > 0) return false;
+  if (options.strict && totals.warning > 0) return false;
   if (options.maxWarnings !== undefined && totals.warning > options.maxWarnings) return false;
   return true;
+}
+
+/**
+ * True when the command line asks for rules the built-in catalog cannot know
+ * about, which is what defers the `--off/--error/--warn` id check until after
+ * the plugins load.
+ */
+function usesPluginSources(argv: string[]): boolean {
+  return argv.includes('--rules-dir') || argv.includes('--plugin');
 }
 
 function parseArgs(argv: string[]): Cli | 'handled' {
   const cli: Cli = {
     paths: [],
     format: 'text',
-    formatFile: false,
-    semanticHash: false,
     strict: false,
     quiet: false,
-    count: false,
     showHelp: false,
     rules: {},
+    rulesDir: [],
+    plugins: [],
     checkNetwork: false,
-    auditFees: false,
-    verifyPostmessage: false,
-    auditQuorum: false,
-    auditDiversity: false,
     followLinks: false,
     verifySep10: false,
-    verifySep38: false,
-    verifySep24: false,
-    verifySep30: false,
-    verifySep12: false,
+    auditQuotes: false,
+    auditUnicodeSecurity: false,
+    auditConsumerProtection: false,
+    auditKycFsm: false,
+    auditFederationSecurity: false,
+    auditSep30Recovery: false,
+    auditCors: false,
+    auditAssetSecurity: false,
+    auditClickjacking: false,
+    verifyPromotions: false,
+    auditSep38Volatility: false,
+    auditSep38Spreads: false,
+    auditSep6Polling: false,
+    auditSep10Jwt: false,
+    testSep12Upload: false,
+    sep10Tokens: [],
+    verifyFederationSrv: false,
+    auditEsgDisclosures: false,
+    verifyPorFeed: false,
+    verifySolanaBridge: false,
+    auditErc4626Vaults: false,
+    verifyAttestations: false,
+    auditHsts: false,
+    auditEmergencyPause: false,
+    auditBridgeQuorum: false,
+    auditOpenTelemetry: false,
     crawlPeers: false,
+    monitorHeartbeat: false,
+    verifyTier1Alignment: false,
     verifyDnssec: false,
-    verifyOverlay: false,
-    verifyBuckets: false,
-    verifyHistoryGaps: false,
-    crawlHistory: false,
+    auditDnsTakeover: false,
+    auditSecrets: false,
+    auditSsrf: false,
+    auditVaultSecrets: false,
     checkContracts: false,
-    checkParity: false,
-    simulateSoroban: false,
-    sorobanRentAudit: false,
+    auditEvents: false,
+    auditReentrancy: false,
     graphIncludeContracts: false,
     graphIncludeValidators: false,
     graphColorByProtocol: false,
@@ -2270,35 +5427,50 @@ function parseArgs(argv: string[]): Cli | 'handled' {
 
       case '-v':
       case '--version':
-        if (hasJsonFormatFlag(argv)) {
-          process.stdout.write(
-            `${JSON.stringify(
-              {
-                name: 'stellar-toml-lint',
-                version: VERSION,
-                node: process.version,
-              },
-              null,
-              2,
-            )}\n`,
-          );
-        } else {
-          process.stdout.write(`${VERSION}\n`);
-        }
+        process.stdout.write(`${VERSION}\n`);
         return 'handled';
 
       case '--list-rules':
-        process.stdout.write(listRules());
-        return 'handled';
+        cli.listRules = true;
+        break;
+
+      case '--category': {
+        const value = requireValue(argv, ++i, arg);
+        if (!(RULE_CATEGORIES as readonly string[]).includes(value)) {
+          throw new Error(
+            `Unknown rule category "${value}". Expected one of: ${RULE_CATEGORIES.join(', ')}.`,
+          );
+        }
+        cli.category = value;
+        break;
+      }
+
+      case '--fixable-only':
+        cli.fixableOnly = true;
+        break;
+
+      case '--explain':
+        cli.explain = requireValue(argv, ++i, arg);
+        break;
+
+      case '--fix':
+        cli.fix = true;
+        break;
+
+      case '--fix-interactive':
+        cli.fixInteractive = true;
+        break;
 
       case '--json-schema':
         process.stdout.write(`${JSON.stringify(getTomlJsonSchema(), null, 2)}\n`);
         return 'handled';
 
       case '--completion': {
-        const shell = requireValue(argv, ++i, arg);
+        const shell = requireValue(argv, i + 1, arg);
         if (!isCompletionShell(shell)) {
-          throw new Error(`Unknown shell "${shell}". Expected bash, zsh, or fish.`);
+          throw new Error(
+            `Unknown shell "${shell}". Expected bash, zsh, fish, powershell, nushell, or elvish.`,
+          );
         }
         process.stdout.write(generateCompletion(shell, allRules));
         return 'handled';
@@ -2308,85 +5480,74 @@ function parseArgs(argv: string[]): Cli | 'handled' {
         cli.lsp = true;
         break;
 
-      case '--install-hook':
-        cli.installHook = requireHookName(argv, ++i, arg);
+      case '--sort-keys':
+        cli.sortKeys = true;
         break;
 
-      case '--uninstall-hook':
-        cli.uninstallHook = requireHookName(argv, ++i, arg);
+      case '--dry-run':
+        cli.dryRun = true;
+        break;
+
+      case '--detect-orphans':
+        cli.detectOrphans = true;
+        break;
+
+      case '--prune-orphaned':
+        cli.pruneOrphaned = true;
+        break;
+
+      case '--allow-key':
+        (cli.allowKeys ??= []).push(requireValue(argv, ++i, arg));
         break;
 
       case '-d':
       case '--domain':
         cli.domain = requireValue(argv, ++i, arg);
         break;
-      case '--export-anchor-tests':
-        cli.exportAnchorTests = requireValue(argv, ++i, arg);
-        break;
-
-      case '--format-file':
-        cli.formatFile = true;
-        break;
-
-      case '--format-style': {
-        const value = requireValue(argv, ++i, arg);
-        if (!isIndentStyle(value)) {
-          throw new Error(`Unknown indentation style "${value}". Expected 2, 4, or tabs.`);
-        }
-        cli.formatStyle = value;
-        break;
-      }
-
-      case '--semantic-hash':
-        cli.semanticHash = true;
-        break;
 
       case '-f':
       case '--format': {
         const value = requireValue(argv, ++i, arg);
-        // `--format ascii|svg|mermaid` is the issue's spelling for selecting a
-        // quorum-graph renderer; keep the ordinary reporter format untouched.
-        if (isQuorumGraphFormat(value)) {
-          cli.graphQuorumFormat = value;
-          break;
-        }
         if (!isFormat(value)) {
           throw new Error(
-            `Unknown format "${value}". Expected text, summary, json, ndjson, sarif, github, junit, html, checkstyle, markdown, pr-comment, ascii, svg, or mermaid.`,
+            `Unknown format "${value}". Expected text, json, ndjson, sarif, github, junit, html, checkstyle, markdown, unix, table-json, syslog, journald, or columnar.`,
           );
+        }
+        if (cli.template !== undefined) {
+          throw new Error('--format cannot be combined with --template.');
         }
         cli.format = value;
         break;
       }
 
-      case '--diff': {
-        const first = requireValue(argv, ++i, arg);
-        const second = argv[i + 1];
-        if (second !== undefined && !second.startsWith('-')) {
-          i++;
-          cli.diff = { base: first, target: second };
-        } else {
-          cli.diff = { target: first };
+      case '--columns':
+        cli.columns = parseColumnList(requireValue(argv, ++i, arg));
+        break;
+
+      case '--csv-table': {
+        const value = requireValue(argv, ++i, arg);
+        if (value !== 'diagnostics' && value !== 'assets' && value !== 'validators') {
+          throw new Error(
+            `Unknown CSV table "${value}". Expected diagnostics, assets, or validators.`,
+          );
         }
+        cli.csvTable = value;
         break;
       }
 
-      case '--diff-style': {
-        const value = requireValue(argv, ++i, arg);
-        if (value !== 'unified' && value !== 'side-by-side') {
-          throw new Error(`Unknown diff style "${value}". Expected unified or side-by-side.`);
-        }
-        cli.diffStyle = value;
+      case '--csv-bom':
+        cli.csvBom = true;
+        break;
+
+      case '--template': {
+        if (cli.format !== 'text') throw new Error('--template cannot be combined with --format.');
+        cli.template = loadReportTemplate(requireValue(argv, ++i, arg));
+        cli.format = 'template';
         break;
       }
 
       case '--strict':
         cli.strict = true;
-        break;
-
-      case '--readiness':
-      case '--score':
-        cli.readiness = true;
         break;
 
       case '-w':
@@ -2397,10 +5558,6 @@ function parseArgs(argv: string[]): Cli | 'handled' {
       case '-i':
       case '--interactive':
         cli.interactive = true;
-        break;
-
-      case '--explore-rules':
-        cli.exploreRules = true;
         break;
 
       case '--no-suggestions':
@@ -2415,167 +5572,189 @@ function parseArgs(argv: string[]): Cli | 'handled' {
         cli.checkNetwork = true;
         break;
 
-      case '--audit-fees':
-        cli.auditFees = true;
-        cli.checkNetwork = true;
+      case '--audit-iac':
+        cli.auditIac = requireValue(argv, ++i, arg);
         break;
 
-      case '--verify-postmessage':
-        cli.verifyPostmessage = true;
-        cli.checkNetwork = true;
-        break;
-
-      case '--postmessage-url': {
-        const value = requireValue(argv, ++i, arg);
-        if (!isUrl(value)) {
-          throw new Error('--postmessage-url expects an http or https URL.');
-        }
-        cli.postmessageUrl = value;
-        break;
-      }
-
-      case '--check-ipv6':
-        cli.checkIpv6 = true;
-        break;
-
-      case '--audit-routing':
-        cli.auditRouting = true;
-        break;
-
-      case '--expected-asn': {
-        const value = requireValue(argv, ++i, arg).replace(/^AS/i, '');
-        if (!/^\d+$/.test(value))
-          throw new Error('--expected-asn expects an AS number, e.g. AS12345.');
-        cli.expectedAsns ??= [];
-        cli.expectedAsns.push(value);
-        break;
-      }
-
-      case '--verify-directory-sync':
-        cli.verifyDirectorySync = true;
-        break;
-
-      case '--directory-feed': {
-        const value = requireValue(argv, ++i, arg);
-        if (!isSupportedWebhookUrl(value)) {
-          throw new Error('--directory-feed expects an http or https URL.');
-        }
-        cli.directoryFeeds ??= [];
-        cli.directoryFeeds.push(value);
-        break;
-      }
-
-      case '--tenant-host':
-        cli.tenantHosts ??= [];
-        cli.tenantHosts.push(requireValue(argv, ++i, arg));
-        break;
-
-      case '--audit-quorum':
-        cli.auditQuorum = true;
-        break;
-
-      case '--audit-multisig':
-        cli.auditMultisig = true;
-        break;
-
-      case '--audit-dos':
-        cli.auditDos = true;
-        break;
-
-      case '--crawl-topology':
-        cli.crawlTopology = true;
-        break;
-
-      case '--audit-diversity':
-        cli.auditDiversity = true;
+      case '--audit-k8s-manifests':
+        cli.auditK8sManifests = requireValue(argv, ++i, arg);
         break;
 
       case '--verify-sep10':
         cli.verifySep10 = true;
         break;
 
-      case '--audit-security':
-        cli.auditSecurity = true;
+      case '--audit-quotes':
+        cli.auditQuotes = true;
         break;
 
-      case '--audit-reserves':
-        cli.auditReserves = true;
+      case '--audit-unicode-security':
+        cli.auditUnicodeSecurity = true;
         break;
 
-      case '--verify-sep6':
-        cli.verifySep6 = true;
+      case '--audit-consumer-protection':
+        cli.auditConsumerProtection = true;
         break;
 
-      case '--verify-sep31':
-        cli.verifySep31 = true;
+      case '--audit-kyc-fsm':
+        cli.auditKycFsm = true;
         break;
 
-      case '--verify-sep8':
-        cli.verifySep8 = true;
+      case '--audit-federation-security':
+        cli.auditFederationSecurity = true;
         break;
 
-      case '--verify-sep38':
-        cli.verifySep38 = true;
+      case '--audit-sep30-recovery':
+        cli.auditSep30Recovery = true;
         break;
 
-      case '--verify-sep24':
-        cli.verifySep24 = true;
+      case '--audit-cors':
+        cli.auditCors = true;
         break;
 
-      case '--verify-sep12':
-        cli.verifySep12 = true;
+      case '--audit-asset-security':
+        cli.auditAssetSecurity = true;
         break;
 
-      case '--verify-sep12-deletion':
-        cli.verifySep12Deletion = true;
+      case '--audit-clickjacking':
+        cli.auditClickjacking = true;
         break;
 
-      case '--verify-sep24-quote-lock':
-        cli.verifySep24QuoteLock = true;
+      case '--verify-promotions':
+        cli.verifyPromotions = true;
         break;
 
-      case '--simulate-sep24':
-        cli.simulateSep24 = true;
+      case '--audit-sep38-volatility':
+        cli.auditSep38Volatility = true;
         break;
 
-      case '--verify-clawback':
-        cli.verifyClawback = true;
+      case '--audit-sep38-spreads':
+        cli.auditSep38Spreads = true;
         break;
 
-      case '--verify-sep30':
-        cli.verifySep30 = true;
+      case '--audit-sep6-polling':
+        cli.auditSep6Polling = true;
+        break;
+
+      case '--audit-sep10-jwt':
+        cli.auditSep10Jwt = true;
+        break;
+
+      case '--test-sep12-upload':
+        cli.testSep12Upload = true;
+        break;
+
+      case '--sep10-token':
+        cli.sep10Tokens.push(requireValue(argv, ++i, arg));
+        break;
+
+      case '--transaction-id':
+        cli.transactionId = requireValue(argv, ++i, arg);
+        break;
+
+      case '--verify-federation-srv':
+        cli.verifyFederationSrv = true;
+        break;
+
+      case '--audit-bridge-replays':
+        cli.auditBridgeReplays = requireValue(argv, ++i, arg);
+        break;
+
+      case '--verify-attestations':
+        cli.verifyAttestations = true;
+        break;
+
+      case '--audit-burn-redemptions':
+        cli.auditBurnRedemptions = requireValue(argv, ++i, arg);
+        break;
+
+      case '--audit-esg-disclosures':
+        cli.auditEsgDisclosures = true;
+        break;
+
+      case '--verify-por-feed':
+        cli.verifyPorFeed = true;
+        break;
+
+      case '--verify-solana-bridge':
+        cli.verifySolanaBridge = true;
+        break;
+
+      case '--audit-erc4626-vaults':
+        cli.auditErc4626Vaults = true;
+        break;
+
+      case '--audit-hsts':
+        cli.auditHsts = true;
+        break;
+
+      case '--audit-emergency-pause':
+        cli.auditEmergencyPause = true;
+        break;
+
+      case '--audit-bridge-quorum':
+        cli.auditBridgeQuorum = true;
+        break;
+
+      case '--audit-opentelemetry':
+        cli.auditOpenTelemetry = true;
+        break;
+
+      case '--audit-offline-pwa':
+        cli.auditOfflinePwa = requireValue(argv, ++i, arg);
+        break;
+
+      case '--audit-edge-compatibility':
+        cli.auditEdgeCompatibility = requireValue(argv, ++i, arg);
+        break;
+
+      case '--verify-wasm-streaming':
+        cli.verifyWasmStreaming = requireValue(argv, ++i, arg);
         break;
 
       case '--crawl-peers':
         cli.crawlPeers = true;
         break;
 
-      case '--verify-overlay':
-        cli.verifyOverlay = true;
+      case '--monitor-heartbeat':
+        cli.monitorHeartbeat = true;
         break;
 
-      case '--verify-buckets':
-        cli.verifyBuckets = true;
+      case '--verify-tier1-alignment':
+        cli.verifyTier1Alignment = true;
         break;
 
-      case '--verify-history-gaps':
-        cli.verifyHistoryGaps = true;
+      case '--tier1-catalog':
+        cli.tier1Catalog = requireValue(argv, ++i, arg);
         break;
 
-      case '--crawl-history':
-        cli.crawlHistory = true;
+      case '--timeout': {
+        const raw = requireValue(argv, ++i, arg);
+        const seconds = Number(raw);
+        if (!Number.isFinite(seconds) || seconds <= 0) {
+          throw new Error(`--timeout expects a positive number of seconds, got "${raw}".`);
+        }
+        cli.heartbeatTimeoutSeconds = seconds;
         break;
+      }
 
       case '--verify-dnssec':
         cli.verifyDnssec = true;
         break;
-
-      case '--verify-dnssec-chain':
-        cli.verifyDnssecChain = true;
+      case '--audit-dns-takeover':
+        cli.auditDnsTakeover = true;
         break;
 
-      case '--report-pr-review':
-        cli.reportPrReview = true;
+      case '--audit-secrets':
+        cli.auditSecrets = true;
+        break;
+
+      case '--audit-ssrf':
+        cli.auditSsrf = true;
+        break;
+
+      case '--audit-vault-secrets':
+        cli.auditVaultSecrets = true;
         break;
 
       case '--follow-links':
@@ -2586,30 +5765,42 @@ function parseArgs(argv: string[]): Cli | 'handled' {
         cli.checkContracts = true;
         break;
 
-      case '--check-parity':
-        cli.checkParity = true;
+      case '--audit-events':
+        cli.auditEvents = true;
         break;
 
-      case '--rpc-url':
+      case '--audit-reentrancy':
+        cli.auditReentrancy = true;
+        break;
+
       case '--soroban-rpc':
         cli.sorobanRpc = requireValue(argv, ++i, arg);
-        break;
-
-      case '--evm-rpc':
-        cli.evmRpc = requireValue(argv, ++i, arg);
-        break;
-
-      case '--simulate-soroban':
-        cli.simulateSoroban = true;
-        break;
-
-      case '--soroban-rent-audit':
-        cli.sorobanRentAudit = true;
         break;
 
       case '--mock-fixtures':
         cli.mockFixtures = requireValue(argv, ++i, arg);
         break;
+
+      case '--record-har':
+        cli.recordHar = requireValue(argv, ++i, arg);
+        break;
+
+      case '--replay-har':
+        cli.replayHar = requireValue(argv, ++i, arg);
+        break;
+
+      case '--run-sandboxed-plugin':
+        cli.runSandboxedPlugin = requireValue(argv, ++i, arg);
+        break;
+
+      case '--sandbox-fuel': {
+        const value = Number(requireValue(argv, ++i, arg));
+        if (!Number.isSafeInteger(value) || value <= 0) {
+          throw new Error('--sandbox-fuel expects a positive integer.');
+        }
+        cli.sandboxFuel = value;
+        break;
+      }
 
       case '--webhook-slack':
       case '--webhook-discord': {
@@ -2647,37 +5838,6 @@ function parseArgs(argv: string[]): Cli | 'handled' {
         break;
       }
 
-      case '--contract-graph': {
-        const value = requireValue(argv, ++i, arg);
-        if (value !== 'json' && value !== 'mermaid') {
-          throw new Error(`Unknown contract graph format "${value}". Expected json or mermaid.`);
-        }
-        cli.contractGraph = value;
-        break;
-      }
-
-      case '--graph-quorum': {
-        const next = argv[i + 1];
-        if (next !== undefined && isQuorumGraphFormat(next)) {
-          cli.graphQuorum = next;
-          i++;
-        } else {
-          cli.graphQuorum = 'ascii';
-        }
-        break;
-      }
-
-      case '--graph-quorum-format': {
-        const value = requireValue(argv, ++i, arg);
-        if (!isQuorumGraphFormat(value)) {
-          throw new Error(
-            `Unknown quorum graph format "${value}". Expected ascii, mermaid, or svg.`,
-          );
-        }
-        cli.graphQuorumFormat = value;
-        break;
-      }
-
       case '--graph-contracts':
         cli.graphIncludeContracts = true;
         break;
@@ -2703,25 +5863,27 @@ function parseArgs(argv: string[]): Cli | 'handled' {
         break;
       }
 
-      case '--fail-on': {
-        const value = requireValue(argv, ++i, arg);
-        if (value !== 'error' && value !== 'warning' && value !== 'info') {
-          throw new Error(
-            `Unknown --fail-on severity "${value}". Expected error, warning, or info.`,
-          );
-        }
-        cli.failOn = value;
-        break;
-      }
-
       case '--off':
       case '--error':
       case '--warn': {
         const id = requireValue(argv, ++i, arg);
-        assertKnownRule(id);
-        cli.rules[id] = arg === '--off' ? 'off' : (arg.slice(2) as Severity);
+        // A plugin id is only known once its module is loaded, which is async and
+        // happens in `main`. When plugin flags are present the check runs there
+        // instead, against the built-ins *plus* the ids that actually loaded.
+        if (!usesPluginSources(argv)) assertKnownRule(id);
+        // The flag says `--warn`; the severity token is `warning`. Storing the
+        // flag's spelling made every summary count read NaN.
+        cli.rules[id] = arg === '--off' ? 'off' : arg === '--warn' ? 'warning' : 'error';
         break;
       }
+
+      case '--rules-dir':
+        cli.rulesDir.push(requireValue(argv, ++i, arg));
+        break;
+
+      case '--plugin':
+        cli.plugins.push(requireValue(argv, ++i, arg));
+        break;
 
       case '--preset': {
         const value = requireValue(argv, ++i, arg);
@@ -2736,15 +5898,6 @@ function parseArgs(argv: string[]): Cli | 'handled' {
         cli.quiet = true;
         break;
 
-      case '--count':
-        cli.count = true;
-        break;
-
-      case '--silent-success':
-      case '--quiet-success':
-        cli.silentSuccess = true;
-        break;
-
       case '--show-help-urls':
         cli.showHelp = true;
         break;
@@ -2756,112 +5909,6 @@ function parseArgs(argv: string[]): Cli | 'handled' {
       case '--no-color':
         cli.color = false;
         break;
-
-      case '--monitor':
-        cli.monitor = true;
-        break;
-
-      case '--serve-metrics': {
-        // Like --serve-mock, the port is optional: only a bare number after
-        // the flag is taken as one, so a file path is left for the next
-        // iteration (e.g. `--monitor --serve-metrics .`).
-        const next = argv[i + 1];
-        if (next !== undefined && /^\d+$/.test(next)) {
-          const port = Number(next);
-          if (port > 65535) throw new Error('--serve-metrics expects a port between 0 and 65535.');
-          cli.serveMetrics = port;
-          i++;
-        } else {
-          cli.serveMetrics = DEFAULT_METRICS_PORT;
-        }
-        break;
-      }
-
-      case '--sla-store':
-        cli.slaStore = requireValue(argv, ++i, arg);
-        break;
-
-      case '--otel-endpoint':
-        cli.otelEndpoint = requireValue(argv, ++i, arg);
-        // Resolved now rather than at export time: pasting a collector's gRPC
-        // URL out of a compose file is the common mistake, and a long lint run
-        // should not end by discovering the endpoint was never going to work.
-        otlpEndpointFor(cli.otelEndpoint, 'traces');
-        break;
-
-      case '--otel-service-name':
-        cli.otelServiceName = requireValue(argv, ++i, arg);
-        break;
-
-      case '--generate-jsonld': {
-        // The output path is optional: a following `.json` argument is the
-        // destination, anything else stays a positional input path and the
-        // document goes to stdout.
-        const next = argv[i + 1];
-        if (next !== undefined && /\.json$/i.test(next)) {
-          cli.generateJsonLd = next;
-          i++;
-        } else {
-          cli.generateJsonLd = '-';
-        }
-        break;
-      }
-
-      case '--interval': {
-        const value = Number(requireValue(argv, ++i, arg));
-        if (!Number.isInteger(value) || value < 1) {
-          throw new Error('--interval expects a positive integer.');
-        }
-        cli.interval = value;
-        break;
-      }
-
-      case '--on-change-webhook':
-        cli.webhookUrl = requireValue(argv, ++i, arg);
-        if (!isSupportedWebhookUrl(cli.webhookUrl)) {
-          throw new Error('--on-change-webhook expects an http or https URL.');
-        }
-        break;
-
-      case '--migrate': {
-        const value = requireValue(argv, ++i, arg);
-        if (value !== 'sep41' && value !== 'v2') {
-          throw new Error(`Unknown migration target "${value}". Expected sep41 or v2.`);
-        }
-        cli.migrate = value;
-        break;
-      }
-
-      case '--migrate-federation':
-        cli.migrateFederation = true;
-        break;
-
-      case '--write':
-        cli.write = true;
-        break;
-
-      case '--fix':
-        cli.fix = true;
-        break;
-
-      case '--dry-run':
-        cli.dryRun = true;
-        break;
-
-      case '--serve-mock': {
-        // The port is optional, so only a bare number after the flag is taken
-        // as one; anything else is left for the next iteration (a file path).
-        const next = argv[i + 1];
-        if (next !== undefined && /^\d+$/.test(next)) {
-          const port = Number(next);
-          if (port > 65535) throw new Error('--serve-mock expects a port between 0 and 65535.');
-          cli.serveMock = port;
-          i++;
-        } else {
-          cli.serveMock = DEFAULT_MOCK_PORT;
-        }
-        break;
-      }
 
       default:
         if (arg.startsWith('--')) throw new Error(`Unknown option "${arg}".`);
@@ -2876,172 +5923,868 @@ function parseArgs(argv: string[]): Cli | 'handled' {
     cli.rules = { ...PRESETS[cli.preset].rules, ...cli.rules };
   }
 
-  if (cli.checkParity && !cli.checkNetwork) {
-    throw new Error('--check-parity requires --check-network.');
+  if (cli.format === 'csv') {
+    // Fail on a bad column list now, with the other usage errors, not mid-run.
+    new CsvComplianceExporter().resolveColumns(cli.csvTable ?? 'diagnostics', cli.columns);
+  } else if (cli.columns !== undefined || cli.csvTable !== undefined || cli.csvBom === true) {
+    throw new Error('--columns, --csv-table and --csv-bom only apply with --format csv.');
   }
 
   return cli;
 }
 
+/** Longest report template file read, in bytes. */
+const MAX_TEMPLATE_BYTES = 1_000_000;
+
 /**
- * Runs the `--monitor` polling daemon and/or the `--serve-metrics` Prometheus
- * exporter until SIGINT or SIGTERM.
- *
- * The metrics endpoint re-lints the most recent body on every scrape, so the
- * exported compliance score and rule counts always match what the daemon last
- * saw. The certificate-expiry and validator probes run at the scrape interval
- * Prometheus controls, not at the change-poll rate. With `--sla-store` the
- * daemon samples a poll at most once a minute into the history behind the
- * 7/30/90-day availability calculation.
+ * Resolves `--template`: a file wins over a built-in name, so a local `slack` file is used as
+ * written. The template is compiled here so a syntax error is reported as a usage error with
+ * its line and column, before any file is linted.
  */
-async function runMonitorDaemon(cli: Cli, paths: string[]): Promise<number> {
-  const target =
-    cli.domain !== undefined ? `https://${cli.domain}/.well-known/stellar.toml` : paths[0]!;
-
-  const sla = new SlaCalculator({
-    ...(cli.slaStore !== undefined ? { path: cli.slaStore } : {}),
-  });
-  if (cli.slaStore !== undefined) await sla.load();
-
-  // The last body the daemon (or stdin) supplied, so a scrape never has to
-  // re-fetch the target just to export a score.
-  let latestSource: string | undefined;
-  if (target === '-') {
+function loadReportTemplate(value: string): ReportTemplate {
+  let template: ReportTemplate;
+  if (isBuiltinTemplate(value) && !existsSync(value)) {
+    const builtin = BUILTIN_TEMPLATES[value];
+    template = { source: builtin.source, escape: builtin.escape };
+  } else {
+    let size: number;
     try {
-      latestSource = await readStdin();
+      size = statSync(value).size;
     } catch {
-      latestSource = undefined;
+      throw new Error(
+        `Cannot read the template "${value}". Give a file path, or one of: ${Object.keys(BUILTIN_TEMPLATES).join(', ')}.`,
+      );
     }
-  }
-
-  const metrics =
-    cli.serveMetrics !== undefined
-      ? new PrometheusMetricsServer({
-          port: cli.serveMetrics,
-          keepAlive: cli.monitor !== true,
-          collect: async () => {
-            let source = latestSource;
-            if (source === undefined && target !== '-') {
-              try {
-                source = await readFile(target, 'utf8');
-              } catch {
-                // The exporter keeps serving empty metrics until the file
-                // exists, so a Kubernetes sidecar can start before the mount.
-                source = undefined;
-              }
-            }
-            if (source === undefined) return {};
-            const result = lint(source, { rules: cli.rules });
-            const doc = (result.parsed ?? {}) as Record<string, unknown>;
-            return collectMetrics(doc, result);
-          },
-        })
-      : undefined;
-
-  if (metrics !== undefined) {
-    try {
-      await metrics.start();
-    } catch (error) {
-      process.stderr.write(`Could not start the metrics server: ${message(error)}\n`);
-      return 2;
+    if (size > MAX_TEMPLATE_BYTES) {
+      throw new Error(`The template "${value}" is larger than ${MAX_TEMPLATE_BYTES} bytes.`);
     }
-    process.stdout.write(`stellar-toml-lint metrics exporter listening on ${metrics.url()}\n`);
+    template = { source: readFileSync(value, 'utf8') };
   }
+  try {
+    new ReportTemplateEngine().compile(template.source);
+  } catch (error) {
+    if (error instanceof TemplateError) {
+      throw new Error(`${value}: ${error.message}`, { cause: error });
+    }
+    throw error;
+  }
+  return template;
+}
 
-  const daemon = cli.monitor
-    ? new MonitorDaemon({
-        url: target,
-        interval: cli.interval,
-        webhookUrl: cli.webhookUrl,
-        sla,
-        onPoll: (sample) => {
-          if (sample.body !== undefined) latestSource = sample.body;
-        },
-      })
-    : undefined;
+function renderCsv(files: { name: string; result: LintResult }[], cli: Cli): string {
+  return new CsvComplianceExporter().export(
+    files.map(({ name, result }) => ({ file: name, result })),
+    {
+      table: cli.csvTable ?? 'diagnostics',
+      ...(cli.columns !== undefined ? { columns: cli.columns } : {}),
+      bom: cli.csvBom === true,
+    },
+  );
+}
 
-  if (daemon !== undefined) await daemon.start();
+interface SubcommandArgs {
+  values: Map<string, string>;
+  booleans: Set<string>;
+  positionals: string[];
+}
 
-  return new Promise<number>((resolve) => {
-    let settled = false;
-    const shutdown = (): void => {
-      if (settled) return;
-      settled = true;
-      daemon?.stop();
-      if (metrics !== undefined) {
-        void metrics.stop().then(
-          () => resolve(0),
-          () => resolve(0),
+function parseSubcommandArgs(
+  argv: string[],
+  valueFlags: string[],
+  booleanFlags: string[] = [],
+): SubcommandArgs {
+  const values = new Map<string, string>();
+  const booleans = new Set<string>();
+  const positionals: string[] = [];
+  const valueSet = new Set(valueFlags);
+  const booleanSet = new Set(booleanFlags);
+
+  for (let i = 0; i < argv.length; i++) {
+    const arg = argv[i] as string;
+    if (booleanSet.has(arg)) {
+      booleans.add(arg);
+      continue;
+    }
+    if (valueSet.has(arg)) {
+      values.set(arg, requireValue(argv, ++i, arg));
+      continue;
+    }
+    if (arg.startsWith('-')) throw new Error(`Unknown option "${arg}".`);
+    positionals.push(arg);
+  }
+  return { values, booleans, positionals };
+}
+
+async function runSubcommand(command: string, argv: string[]): Promise<number> {
+  switch (command) {
+    case 'audit-reserves': {
+      const { ReserveBreakdownCalculator } = await import('./horizon/reserveCalculator.js');
+      const args = parseSubcommandArgs(argv, [
+        '--account',
+        '--horizon',
+        '--safety-stroops',
+        '--warn-at',
+        '--format',
+      ]);
+      const id = args.values.get('--account');
+      const file = args.positionals[0];
+      const ids = id ? [id] : file ? parseToml(await readFile(file, 'utf8')).ACCOUNTS : undefined;
+      if (!Array.isArray(ids) || !ids.length || !ids.every((v) => typeof v === 'string'))
+        throw new Error('Supply --account or a stellar.toml with ACCOUNTS');
+      const safety = BigInt(args.values.get('--safety-stroops') ?? '10000000'),
+        limit = Number(args.values.get('--warn-at') ?? 950);
+      if (safety < 0n || !Number.isInteger(limit) || limit < 1 || limit > 1000)
+        throw new Error('Invalid reserve warning limits');
+      const rows = await new ReserveBreakdownCalculator(
+        args.values.get('--horizon'),
+        safety,
+        limit,
+      ).run(ids as string[]);
+      const json = JSON.stringify(rows, (_, value) =>
+        typeof value === 'bigint' ? value.toString() : value,
+      );
+      if (args.values.get('--format') === 'json') process.stdout.write(json + '\n');
+      else {
+        process.stdout.write('XLM reserve breakdown (stroops)' + '\n');
+        for (const row of rows) {
+          for (const [label, value] of Object.entries(row)) {
+            process.stdout.write(label.padEnd(16) + ' | ' + String(value) + '\n');
+          }
+          process.stdout.write('\n');
+        }
+      }
+      return rows.some((row) => row.warnings.length) ? 1 : 0;
+    }
+    case 'audit-rpc-feestats':
+      return runAuditRpcFeeStats(argv);
+    case 'audit-horizon-assets': {
+      const { HorizonAssetAnomalyDetector } = await import('./horizon/assetAnomalyDetector.js');
+      const args = parseSubcommandArgs(argv, ['--horizon', '--claimable-percent', '--format']);
+      const file = args.positionals[0];
+      if (!file) throw new Error('Provide a stellar.toml file');
+      const { CURRENCIES } = parseToml(await readFile(file, 'utf8'));
+      if (!Array.isArray(CURRENCIES)) throw new Error('Expected CURRENCIES');
+      const detector = new HorizonAssetAnomalyDetector(
+        args.values.get('--horizon'),
+        Number(args.values.get('--claimable-percent') ?? 25),
+      );
+      const rows = await detector.run(CURRENCIES as unknown as Parameters<typeof detector.run>[0]);
+      const json = JSON.stringify(rows, (_, v) => (typeof v === 'bigint' ? v.toString() : v));
+      if (args.values.get('--format') === 'json') process.stdout.write(json + '\n');
+      else {
+        process.stdout.write('Asset distribution (stroops)' + '\n');
+        for (const row of rows) {
+          for (const [label, value] of Object.entries(row)) {
+            process.stdout.write(label.padEnd(16) + ' | ' + String(value) + '\n');
+          }
+          process.stdout.write('\n');
+        }
+      }
+      return rows.some((row) => row.warnings.length) ? 1 : 0;
+    }
+    case 'watch-effects':
+      return runWatchEffects(argv);
+    case 'audit-rpc-events': {
+      const { SorobanEventsPaginationVerifier } =
+        await import('./horizon/sorobanEventsVerifier.js');
+      const args = parseSubcommandArgs(argv, [
+        '--rpc-url',
+        '--contract-id',
+        '--start-ledger',
+        '--max-pages',
+      ]);
+      const url = args.values.get('--rpc-url'),
+        id = args.values.get('--contract-id');
+      if (!url || !id) throw new Error('Provide --rpc-url and --contract-id');
+      const start = args.values.get('--start-ledger');
+      const result = await new SorobanEventsPaginationVerifier(url).run(
+        { type: 'contract', contractIds: [id] },
+        start === undefined ? undefined : Number(start),
+        Number(args.values.get('--max-pages') ?? 100),
+      );
+      process.stdout.write(JSON.stringify(result, null, 2) + '\n');
+      return 0;
+    }
+    case 'sandbox':
+      return runSandbox(argv);
+    case 'audit-rpc-parity': {
+      const { RpcProviderDivergenceDetector } = await import('./horizon/rpcDivergenceDetector.js');
+      const args = parseSubcommandArgs(argv, ['--urls', '--max-lag', '--timeout-ms']);
+      const urls = args.values
+        .get('--urls')
+        ?.split(',')
+        .map((s) => s.trim())
+        .filter(Boolean);
+      if (!urls?.length) throw new Error('Provide --urls');
+      const report = await new RpcProviderDivergenceDetector(
+        Number(args.values.get('--timeout-ms') ?? 5000),
+        Number(args.values.get('--max-lag') ?? 3),
+      ).run(urls);
+      process.stdout.write(JSON.stringify(report, null, 2) + '\n');
+      return report.failures.length || report.providers.some((row) => row.diagnostics.length)
+        ? 1
+        : 0;
+    }
+    case 'verify-ledger-chain':
+      return runVerifyLedgerChain(argv);
+    case 'history':
+      return runHistorySubcommand(argv);
+    case 'export-ddl':
+      return runExportDdlSubcommand(argv);
+    case 'leaderboard':
+      return runLeaderboardSubcommand(argv);
+    case 'attest':
+      return runAttestSubcommand(argv);
+    case 'precompute-contract-id': {
+      const { ContractAddressPrecomputeVerifier, assetFromParts } =
+        await import('./soroban/addressPrecomputeVerifier.js');
+      const args = parseSubcommandArgs(argv, [
+        '--deployer',
+        '--salt',
+        '--network',
+        '--constructor-args-xdr',
+        '--asset',
+        '--issuer',
+      ]);
+      const verifier = new ContractAddressPrecomputeVerifier();
+      const network = args.values.get('--network') ?? 'public';
+      const assetCode = args.values.get('--asset');
+      if (assetCode !== undefined) {
+        const asset = assetFromParts(assetCode, args.values.get('--issuer'));
+        if (asset === undefined) throw new Error('Invalid --asset/--issuer pair.');
+        process.stdout.write(`${verifier.precomputeAsset(asset, network)}\n`);
+        return 0;
+      }
+      const deployer = args.values.get('--deployer');
+      const salt = args.values.get('--salt');
+      if (deployer === undefined || salt === undefined) {
+        throw new Error('Provide --deployer and --salt (or --asset).');
+      }
+      const result = verifier.precomputeAddress({
+        networkPassphrase: network,
+        deployer,
+        saltHex: salt,
+        ...(args.values.get('--constructor-args-xdr') !== undefined
+          ? { constructorArgsXdr: args.values.get('--constructor-args-xdr') as string }
+          : {}),
+      });
+      process.stdout.write(
+        JSON.stringify(
+          result,
+          (_, value) => (typeof value === 'bigint' ? value.toString() : value),
+          2,
+        ) + '\n',
+      );
+      return 0;
+    }
+    case 'decode-trace': {
+      const { decodeTrace, renderTraceText, reportToJson } =
+        await import('./soroban/diagnosticTraceDecoder.js');
+      const args = parseSubcommandArgs(argv, ['--events', '--spec'], ['--json']);
+      const eventsFile = args.values.get('--events');
+      if (eventsFile === undefined) throw new Error('Provide --events <file.json>.');
+      const raw = JSON.parse(await readFile(eventsFile, 'utf8')) as unknown;
+      const events = Array.isArray(raw)
+        ? (raw as string[])
+        : Array.isArray((raw as { events?: unknown }).events)
+          ? (raw as { events: string[] }).events
+          : Array.isArray((raw as { diagnosticEvents?: unknown }).diagnosticEvents)
+            ? (raw as { diagnosticEvents: string[] }).diagnosticEvents
+            : undefined;
+      if (events === undefined)
+        throw new Error('Events file must contain an array of base64 DiagnosticEvent XDR.');
+      const specPath = args.values.get('--spec');
+      const specWasm = specPath === undefined ? undefined : await readFile(specPath);
+      const report = decodeTrace(events, {
+        ...(specWasm !== undefined ? { specWasm } : {}),
+      });
+      if (args.booleans.has('--json')) {
+        process.stdout.write(JSON.stringify(reportToJson(report), null, 2) + '\n');
+      } else {
+        process.stdout.write(
+          renderTraceText(report, { color: process.env.NO_COLOR === undefined }) + '\n',
+        );
+      }
+      return report.failedLeaf !== undefined || report.errors.length > 0 ? 1 : 0;
+    }
+    case 'audit-storage-keys': {
+      const { analyzeEntryKeys, analyzeWasmStorageKeys, compareWasmStorageLayouts } =
+        await import('./soroban/storageNamespaceAnalyzer.js');
+      const args = parseSubcommandArgs(argv, ['--wasm', '--compare', '--keys'], ['--json']);
+      const wasmPath = args.values.get('--wasm');
+      const keysPath = args.values.get('--keys');
+      if (wasmPath === undefined && keysPath === undefined) {
+        throw new Error('Provide --wasm <file.wasm> or --keys <keys.json>.');
+      }
+      const output: Record<string, unknown> = {};
+      let hasFindings = false;
+      if (wasmPath !== undefined) {
+        const analysis = analyzeWasmStorageKeys(await readFile(wasmPath));
+        output.analysis = analysis;
+        hasFindings ||= !analysis.clean;
+        const comparePath = args.values.get('--compare');
+        if (comparePath !== undefined) {
+          const diff = compareWasmStorageLayouts(
+            await readFile(wasmPath),
+            await readFile(comparePath),
+          );
+          output.compare = diff;
+          hasFindings ||= !diff.compatible;
+        }
+      }
+      if (keysPath !== undefined) {
+        const raw = JSON.parse(await readFile(keysPath, 'utf8')) as unknown;
+        if (!Array.isArray(raw))
+          throw new Error('--keys file must contain a JSON array of entries.');
+        const { analysis } = analyzeEntryKeys(raw as Parameters<typeof analyzeEntryKeys>[0]);
+        output.keys = analysis;
+        hasFindings ||= !analysis.clean;
+      }
+      if (args.booleans.has('--json')) {
+        process.stdout.write(
+          JSON.stringify(
+            output,
+            (_, value) => (typeof value === 'bigint' ? value.toString() : value),
+            2,
+          ) + '\n',
         );
       } else {
-        resolve(0);
+        process.stdout.write(JSON.stringify(output, null, 2) + '\n');
       }
-    };
-    process.once('SIGINT', shutdown);
-    process.once('SIGTERM', shutdown);
-  });
+      return hasFindings ? 1 : 0;
+    }
+    case 'audit-timelock': {
+      const { auditTimelock } = await import('./soroban/timelockVerifier.js');
+      const args = parseSubcommandArgs(argv, ['--config', '--now'], ['--json']);
+      const configPath = args.values.get('--config');
+      if (configPath === undefined) throw new Error('Provide --config <timelock.json>.');
+      const config = JSON.parse(await readFile(configPath, 'utf8')) as Parameters<
+        typeof auditTimelock
+      >[0];
+      const now = args.values.get('--now');
+      const result = auditTimelock(config, now === undefined ? {} : { now: Number(now) });
+      const json = JSON.stringify(
+        result,
+        (_, value) => (typeof value === 'bigint' ? value.toString() : value),
+        2,
+      );
+      if (args.booleans.has('--json')) process.stdout.write(json + '\n');
+      else {
+        process.stdout.write(
+          `Timelock audit: ${result.compliant ? 'compliant' : 'issues found'}\n`,
+        );
+        for (const diagnostic of result.diagnostics) {
+          process.stdout.write(`- [${diagnostic.severity}] ${diagnostic.message}\n`);
+        }
+        for (const timeline of result.timelines) {
+          process.stdout.write(
+            `- proposal ${timeline.id ?? timeline.hash.slice(0, 12)}: ${timeline.status}, executable in ${timeline.secondsUntilExecutable}s, expires in ${timeline.secondsUntilExpiry}s\n`,
+          );
+        }
+      }
+      return result.compliant ? 0 : 1;
+    }
+    case 'audit-vault-inflation': {
+      const { auditVaultInflation } = await import('./soroban/vaultInflationAuditor.js');
+      const args = parseSubcommandArgs(argv, ['--config'], ['--json']);
+      const configPath = args.values.get('--config');
+      if (configPath === undefined) throw new Error('Provide --config <vault-sim.json>.');
+      const config = JSON.parse(await readFile(configPath, 'utf8')) as Parameters<
+        typeof auditVaultInflation
+      >[0];
+      const result = auditVaultInflation(config);
+      const json = JSON.stringify(
+        result,
+        (_, value) => (typeof value === 'bigint' ? value.toString() : value),
+        2,
+      );
+      if (args.booleans.has('--json')) process.stdout.write(json + '\n');
+      else {
+        process.stdout.write(
+          `Vault classification: ${result.classification} (safe: ${result.safe})\n`,
+        );
+        for (const diagnostic of result.diagnostics) {
+          process.stdout.write(`- [${diagnostic.severity}] ${diagnostic.message}\n`);
+        }
+        for (const step of result.remediation) process.stdout.write(`  remedy: ${step}\n`);
+      }
+      return result.safe ? 0 : 1;
+    }
+    case 'audit-paymaster': {
+      const { auditPaymaster } = await import('./soroban/paymasterVerifier.js');
+      const args = parseSubcommandArgs(argv, ['--policy', '--xdr', '--current-ledger'], ['--json']);
+      const policyPath = args.values.get('--policy');
+      if (policyPath === undefined) throw new Error('Provide --policy <policy.json>.');
+      const policy = JSON.parse(await readFile(policyPath, 'utf8')) as Parameters<
+        typeof auditPaymaster
+      >[0];
+      const xdrPath = args.values.get('--xdr');
+      const envelopeXdr = xdrPath === undefined ? undefined : await readFile(xdrPath, 'utf8');
+      const result = auditPaymaster(
+        policy,
+        envelopeXdr?.trim(),
+        Number(args.values.get('--current-ledger') ?? 0),
+      );
+      const json = JSON.stringify(
+        result,
+        (_, value) => (typeof value === 'bigint' ? value.toString() : value),
+        2,
+      );
+      if (args.booleans.has('--json')) process.stdout.write(json + '\n');
+      else {
+        process.stdout.write(`Paymaster rating: ${result.rating} (safe: ${result.safe})\n`);
+        for (const invocation of result.invocations) {
+          process.stdout.write(`- invoke ${invocation.contractId}.${invocation.functionName}\n`);
+        }
+        for (const diagnostic of result.diagnostics) {
+          process.stdout.write(`- [${diagnostic.severity}] ${diagnostic.message}\n`);
+        }
+      }
+      return result.safe ? 0 : 1;
+    }
+    case 'audit-scval': {
+      const { scanScValXdr, scanResultDiagnostics } = await import('./soroban/scValDosGuard.js');
+      const args = parseSubcommandArgs(
+        argv,
+        ['--xdr', '--max-depth', '--max-nodes', '--max-bytes'],
+        ['--json'],
+      );
+      const xdrInput = args.values.get('--xdr');
+      if (xdrInput === undefined) throw new Error('Provide --xdr <base64>.');
+      const readPositive = (flag: string): number | undefined => {
+        const raw = args.values.get(flag);
+        if (raw === undefined) return undefined;
+        const value = Number(raw);
+        if (!Number.isInteger(value) || value <= 0) throw new Error(`Invalid ${flag} value.`);
+        return value;
+      };
+      const maxDepth = readPositive('--max-depth');
+      const maxNodes = readPositive('--max-nodes');
+      const maxBytes = readPositive('--max-bytes');
+      const result = scanScValXdr(xdrInput, {
+        ...(maxDepth !== undefined ? { maxDepth } : {}),
+        ...(maxNodes !== undefined ? { maxNodes } : {}),
+        ...(maxBytes !== undefined ? { maxBytes } : {}),
+      });
+      const diagnostics = scanResultDiagnostics(result);
+      if (args.booleans.has('--json')) {
+        process.stdout.write(JSON.stringify({ result, diagnostics }, null, 2) + '\n');
+      } else {
+        process.stdout.write(
+          `ScVal scan: ${result.safe ? 'safe' : 'unsafe'} (nodes ${result.nodeCount}, depth ${result.maxDepthSeen}, bytes ${result.bytes})\n`,
+        );
+        for (const finding of result.findings) {
+          process.stdout.write(`- ${finding.kind} at ${finding.offset}: ${finding.message}\n`);
+        }
+      }
+      return result.safe ? 0 : 1;
+    }
+    case 'audit-oracle-median': {
+      const { auditOracleMedianizer } = await import('./soroban/oracleMedianizerVerifier.js');
+      const args = parseSubcommandArgs(
+        argv,
+        ['--feeds', '--max-deviation-bps', '--min-quorum', '--now', '--heartbeat'],
+        ['--json'],
+      );
+      const feedsPath = args.values.get('--feeds');
+      if (feedsPath === undefined) throw new Error('Provide --feeds <snapshot.json>.');
+      const parsed = JSON.parse(await readFile(feedsPath, 'utf8')) as Record<string, unknown>;
+      const config = {
+        ...parsed,
+        ...(args.values.get('--max-deviation-bps') !== undefined
+          ? { maxDeviationBps: Number(args.values.get('--max-deviation-bps')) }
+          : {}),
+        ...(args.values.get('--min-quorum') !== undefined
+          ? { minQuorum: Number(args.values.get('--min-quorum')) }
+          : {}),
+        ...(args.values.get('--now') !== undefined
+          ? { now: Number(args.values.get('--now')) }
+          : {}),
+        ...(args.values.get('--heartbeat') !== undefined
+          ? { defaultHeartbeatSeconds: Number(args.values.get('--heartbeat')) }
+          : {}),
+      } as Parameters<typeof auditOracleMedianizer>[0];
+      const result = auditOracleMedianizer(config);
+      const json = JSON.stringify(
+        result,
+        (_, value) => (typeof value === 'bigint' ? value.toString() : value),
+        2,
+      );
+      if (args.booleans.has('--json')) process.stdout.write(json + '\n');
+      else {
+        process.stdout.write(
+          `Oracle median: ${result.median} (active ${result.activeCount}/${result.totalCount}, quorum ${result.minQuorum}, met ${result.quorumMet})\n`,
+        );
+        for (const diagnostic of result.diagnostics) {
+          process.stdout.write(`- [${diagnostic.severity}] ${diagnostic.message}\n`);
+        }
+      }
+      return result.safe ? 0 : 1;
+    }
+    case 'verify-passkey': {
+      const { verifyPasskeyAssertion } = await import('./soroban/passkeyVerifier.js');
+      const args = parseSubcommandArgs(
+        argv,
+        ['--assertion', '--domain', '--origin'],
+        ['--require-uv', '--json'],
+      );
+      const assertionPath = args.values.get('--assertion');
+      const domain = args.values.get('--domain');
+      if (assertionPath === undefined || domain === undefined) {
+        throw new Error('Provide --assertion <file.json> and --domain <domain>.');
+      }
+      const assertion = JSON.parse(await readFile(assertionPath, 'utf8')) as Parameters<
+        typeof verifyPasskeyAssertion
+      >[0];
+      const origin = args.values.get('--origin');
+      const result = verifyPasskeyAssertion(assertion, {
+        domain,
+        requireUserVerification: args.booleans.has('--require-uv'),
+        ...(origin === undefined ? {} : { expectedOrigin: origin }),
+      });
+      if (args.booleans.has('--json')) process.stdout.write(JSON.stringify(result, null, 2) + '\n');
+      else {
+        process.stdout.write(`Passkey assertion: ${result.valid ? 'valid' : 'rejected'}\n`);
+        for (const diagnostic of result.diagnostics) {
+          process.stdout.write(`- [${diagnostic.severity}] ${diagnostic.message}\n`);
+        }
+      }
+      return result.valid ? 0 : 1;
+    }
+    case 'estimate-bls-budget': {
+      const { SorobanBlsBudgetEstimator, groth16Workload, thresholdBlsWorkload } =
+        await import('./soroban/blsBudgetEstimator.js');
+      const args = parseSubcommandArgs(
+        argv,
+        [
+          '--msm-g1',
+          '--msm-g2',
+          '--pairings',
+          '--groth16-inputs',
+          '--threshold-signers',
+          '--wasm',
+          '--params',
+        ],
+        ['--json'],
+      );
+      const count = (flag: string): number | undefined => {
+        const raw = args.values.get(flag);
+        if (raw === undefined) return undefined;
+        const value = Number(raw);
+        if (!Number.isSafeInteger(value) || value < 0) {
+          throw new Error(`${flag} must be a non-negative integer.`);
+        }
+        return value;
+      };
+      const groth16 = count('--groth16-inputs');
+      const signers = count('--threshold-signers');
+      const msmG1 = count('--msm-g1');
+      const msmG2 = count('--msm-g2');
+      const pairings = count('--pairings');
+      type Workload = ReturnType<typeof groth16Workload>;
+      let workload: Workload;
+      if (groth16 !== undefined) workload = groth16Workload(groth16);
+      else if (signers !== undefined) workload = thresholdBlsWorkload(signers);
+      else {
+        workload = {
+          ...(msmG1 === undefined ? {} : { g1Msm: [msmG1] }),
+          ...(msmG2 === undefined ? {} : { g2Msm: [msmG2] }),
+          ...(pairings === undefined ? {} : { pairings: [pairings] }),
+        };
+      }
+      if (Object.keys(workload).length === 0) {
+        throw new Error(
+          'Provide --msm-g1, --msm-g2, --pairings, --groth16-inputs or --threshold-signers.',
+        );
+      }
+      const paramsPath = args.values.get('--params');
+      const options =
+        paramsPath === undefined
+          ? {}
+          : (JSON.parse(await readFile(paramsPath, 'utf8')) as ConstructorParameters<
+              typeof SorobanBlsBudgetEstimator
+            >[0]);
+      const wasmPath = args.values.get('--wasm');
+      const wasm = wasmPath === undefined ? undefined : await readFile(wasmPath);
+      const estimate = new SorobanBlsBudgetEstimator(options).estimate(workload, wasm);
+      if (args.booleans.has('--json')) {
+        process.stdout.write(
+          JSON.stringify(
+            estimate,
+            (_, value) => (typeof value === 'bigint' ? value.toString() : value),
+            2,
+          ) + '\n',
+        );
+      } else {
+        process.stdout.write(
+          `BLS12-381 budget: CPU ${estimate.cpu.lower}..${estimate.cpu.upper} of ${estimate.limits.txMaxInstructions}, memory ${estimate.mem.lower}..${estimate.mem.upper} of ${estimate.limits.txMemoryLimit} bytes (${estimate.fits ? 'fits' : 'over limit'})\n`,
+        );
+        for (const call of estimate.calls) {
+          process.stdout.write(
+            `- ${call.hostFunction}${call.size === undefined ? '' : `(${call.size})`} x${call.count}: ${call.cpu} CPU, ${call.mem} bytes\n`,
+          );
+        }
+        for (const diagnostic of estimate.diagnostics) {
+          process.stdout.write(`- [${diagnostic.severity}] ${diagnostic.message}\n`);
+        }
+        for (const entry of estimate.wasmImports ?? []) {
+          process.stdout.write(
+            `- imports ${entry.hostFunction} (${entry.module}.${entry.field})\n`,
+          );
+        }
+        for (const tip of estimate.recommendations) process.stdout.write(`  tip: ${tip}\n`);
+      }
+      return estimate.fits ? 0 : 1;
+    }
+    case 'plan-restore': {
+      const { RestoreFootprintPlanner } = await import('./soroban/restoreFootprintPlanner.js');
+      const args = parseSubcommandArgs(
+        argv,
+        [
+          '--keys',
+          '--max-entries',
+          '--max-bytes',
+          '--write-fee',
+          '--rent-per-byte',
+          '--base-fee',
+          '--format',
+        ],
+        [],
+      );
+      const keysPath = args.values.get('--keys');
+      if (keysPath === undefined) throw new Error('Provide --keys <archived.json>.');
+      const raw = JSON.parse(await readFile(keysPath, 'utf8')) as unknown;
+      const keys = Array.isArray(raw)
+        ? (raw as Parameters<InstanceType<typeof RestoreFootprintPlanner>['plan']>[0])
+        : ((raw as { keys?: Parameters<InstanceType<typeof RestoreFootprintPlanner>['plan']>[0] })
+            .keys ?? []);
+      if (!Array.isArray(keys))
+        throw new Error('Keys file must contain an array of LedgerKey entries.');
+      const planner = new RestoreFootprintPlanner({
+        ...(args.values.get('--max-entries') !== undefined
+          ? { maxEntriesPerBatch: Number(args.values.get('--max-entries')) }
+          : {}),
+        ...(args.values.get('--max-bytes') !== undefined
+          ? { maxWriteBytesPerBatch: Number(args.values.get('--max-bytes')) }
+          : {}),
+        ...(args.values.get('--write-fee') !== undefined
+          ? { writeLedgerEntryFeeStroops: args.values.get('--write-fee') as string }
+          : {}),
+        ...(args.values.get('--rent-per-byte') !== undefined
+          ? { rentPerByteStroops: args.values.get('--rent-per-byte') as string }
+          : {}),
+        ...(args.values.get('--base-fee') !== undefined
+          ? { baseFeeStroops: args.values.get('--base-fee') as string }
+          : {}),
+      });
+      const plan = planner.plan(keys);
+      const markdown = planner.toMarkdown(plan);
+      if (args.values.get('--format') === 'markdown') {
+        process.stdout.write(markdown + '\n');
+      } else {
+        process.stdout.write(
+          JSON.stringify(
+            { ...plan, markdown },
+            (_, value) => (typeof value === 'bigint' ? value.toString() : value),
+            2,
+          ) + '\n',
+        );
+      }
+      return plan.withinLimits ? 0 : 1;
+    }
+    default:
+      if (COMPLIANCE_COMMANDS.has(command)) return runComplianceCommand(command, argv);
+      if (SUPPLY_CHAIN_COMMANDS.has(command)) return runSupplyChainCommand(command, argv);
+      throw new Error(`Unknown command "${command}".`);
+  }
 }
 
-/**
- * Serves `path` and the mock anchor endpoints generated from it until SIGINT
- * or SIGTERM, then closes the server and resolves with exit code 0.
- */
-async function serveMock(path: string, port: number): Promise<number> {
-  if (path === '-') {
-    process.stderr.write('--serve-mock needs a file path; it cannot serve stdin.\n');
-    return 2;
+async function runAuditRpcFeeStats(argv: string[]): Promise<number> {
+  const args = parseSubcommandArgs(argv, [
+    '--urls',
+    '--format',
+    '--stellar-toml',
+    '--min-protocol',
+  ]);
+  const rawUrls = args.values.get('--urls');
+  if (!rawUrls) throw new Error('audit-rpc-feestats requires --urls <u1,u2>.');
+  const urls = rawUrls
+    .split(',')
+    .map((value) => value.trim())
+    .filter((value) => value.length > 0);
+  if (urls.length === 0) throw new Error('--urls must contain at least one URL.');
+
+  const format = args.values.get('--format') ?? 'md';
+  if (format !== 'md' && format !== 'markdown' && format !== 'json') {
+    throw new Error(`Unknown format "${format}". Expected md or json.`);
   }
 
-  let source: string;
-  try {
-    source = await readFile(path, 'utf8');
-  } catch (error) {
-    process.stderr.write(`${message(error)}\n`);
-    return 2;
-  }
-  const { parsed } = lint(source);
-  if (parsed === undefined) {
-    process.stderr.write(`${path} is not valid TOML; run the linter on it first.\n`);
-    return 2;
+  const stellarTomlPath = args.values.get('--stellar-toml');
+  const stellarToml = stellarTomlPath ? await readFile(stellarTomlPath, 'utf8') : undefined;
+  const minProtocolRaw = args.values.get('--min-protocol');
+  let minProtocolVersion: number | undefined;
+  if (minProtocolRaw !== undefined) {
+    const parsed = Number(minProtocolRaw);
+    if (!Number.isInteger(parsed) || parsed < 0) {
+      throw new Error('--min-protocol expects a non-negative integer.');
+    }
+    minProtocolVersion = parsed;
   }
 
-  const secret = process.env.STELLAR_TOML_MOCK_SIGNING_SECRET;
-  const { server, signer } = createMockServer({
-    source,
-    doc: parsed,
-    ...(secret ? { signingSecret: secret } : {}),
+  const report = await new RpcFeeVersionMatrixTester().run(urls, {
+    ...(stellarToml !== undefined ? { stellarToml } : {}),
+    ...(minProtocolVersion !== undefined ? { minProtocolVersion } : {}),
   });
-
-  try {
-    await new Promise<void>((resolveListen, rejectListen) => {
-      server.once('error', rejectListen);
-      server.listen(port, () => resolveListen());
-    });
-  } catch (error) {
-    process.stderr.write(`Could not start the mock server: ${message(error)}\n`);
-    return 2;
-  }
-
-  const address = server.address();
-  const boundPort = typeof address === 'object' && address !== null ? address.port : port;
-  process.stdout.write(formatRoutingTable(`http://localhost:${boundPort}`, signer));
-
-  return new Promise<number>((resolveExit) => {
-    const shutdown = (): void => {
-      server.closeAllConnections();
-      server.close(() => resolveExit(0));
-    };
-    process.once('SIGINT', shutdown);
-    process.once('SIGTERM', shutdown);
-  });
+  process.stdout.write(
+    format === 'json' ? renderFeeVersionJson(report) : renderFeeVersionMarkdown(report),
+  );
+  return report.ok ? 0 : 1;
 }
 
-function requireHookName(argv: string[], index: number, flag: string): HookName {
-  const value = requireValue(argv, index, flag);
-  if (!isHookName(value)) {
-    throw new Error(`Unknown hook "${value}". Expected pre-commit or pre-push.`);
+async function runWatchEffects(argv: string[]): Promise<number> {
+  const args = parseSubcommandArgs(
+    argv,
+    ['--domain', '--horizon', '--cursor-file', '--webhook', '--limit'],
+    ['--once'],
+  );
+  const domain = args.values.get('--domain');
+  if (!domain) throw new Error('watch-effects requires --domain <domain>.');
+  const host = domain.replace(/^https?:\/\//, '').replace(/\/.*$/, '');
+  const tomlUrl = `https://${host}/.well-known/stellar.toml`;
+  const response = await fetch(tomlUrl);
+  if (!response.ok) {
+    throw new Error(`${tomlUrl} returned HTTP ${response.status}`);
   }
-  return value;
+  const stellarToml = await response.text();
+
+  const limitRaw = args.values.get('--limit');
+  let pollLimit = 200;
+  if (limitRaw !== undefined) {
+    const parsed = Number(limitRaw);
+    if (!Number.isInteger(parsed) || parsed <= 0) {
+      throw new Error('--limit expects a positive integer.');
+    }
+    pollLimit = parsed;
+  }
+
+  const cursorFile =
+    args.values.get('--cursor-file') ?? join(tmpdir(), 'stellar-toml-lint-effects-cursor.json');
+  const webhook = args.values.get('--webhook');
+  const horizonUrl = args.values.get('--horizon');
+  const watchdog = new HorizonEffectsWatchdog(stellarToml, {
+    ...(horizonUrl ? { horizonUrl } : {}),
+    cursorStore: new FileCursorStore(cursorFile),
+    ...(webhook ? { dispatcher: new EffectsIncidentWebhookDispatcher(webhook) } : {}),
+    pollLimit,
+  });
+
+  if (args.booleans.has('--once')) {
+    const result = await watchdog.pollOnce();
+    process.stdout.write(`${JSON.stringify(result, null, 2)}\n`);
+    return result.ok ? 0 : 1;
+  }
+
+  const controller = new AbortController();
+  const stop = (): void => controller.abort();
+  process.once('SIGINT', stop);
+  process.once('SIGTERM', stop);
+  try {
+    const result = await watchdog.watch(controller.signal);
+    process.stdout.write(`${JSON.stringify(result, null, 2)}\n`);
+    return result.ok ? 0 : 1;
+  } finally {
+    process.off('SIGINT', stop);
+    process.off('SIGTERM', stop);
+  }
+}
+
+async function runSandbox(argv: string[]): Promise<number> {
+  if (argv[0] !== 'provision') {
+    throw new Error('Unknown sandbox command. Use: sandbox provision --network testnet|futurenet.');
+  }
+  const args = parseSubcommandArgs(
+    argv.slice(1),
+    [
+      '--network',
+      '--network-passphrase',
+      '--set-home-domain',
+      '--signers',
+      '--merge-to',
+      '--friendbot-url',
+      '--horizon-url',
+    ],
+    ['--memo-required', '--no-toml', '--teardown'],
+  );
+
+  const networkInput = args.values.get('--network');
+  const passphraseInput = args.values.get('--network-passphrase');
+  // Guard at the CLI layer as well as inside the harness constructor.
+  const network = resolveSandboxNetwork({
+    ...(networkInput !== undefined ? { network: networkInput } : {}),
+    ...(passphraseInput !== undefined ? { networkPassphrase: passphraseInput } : {}),
+  });
+
+  const friendbotUrl = args.values.get('--friendbot-url');
+  const horizonUrl = args.values.get('--horizon-url');
+  const harness = new FriendbotSandboxHarness({
+    network,
+    ...(passphraseInput !== undefined ? { networkPassphrase: passphraseInput } : {}),
+    ...(friendbotUrl ? { friendbotUrl } : {}),
+    ...(horizonUrl ? { horizonUrl } : {}),
+  });
+
+  const signersRaw = args.values.get('--signers');
+  const signers = signersRaw
+    ? signersRaw
+        .split(',')
+        .map((value) => value.trim())
+        .filter((value) => value.length > 0)
+    : [];
+  const homeDomain = args.values.get('--set-home-domain');
+  const mergeDestination = args.values.get('--merge-to');
+  const result = await harness.provision({
+    ...(homeDomain ? { homeDomain } : {}),
+    ...(mergeDestination ? { mergeDestination } : {}),
+    ...(args.booleans.has('--memo-required') ? { setMemoRequired: true } : {}),
+    ...(args.booleans.has('--no-toml') ? { writeStellarToml: false } : {}),
+    signers,
+  });
+  process.stdout.write(`${JSON.stringify(result, null, 2)}\n`);
+
+  if (args.booleans.has('--teardown')) {
+    const teardown = await harness.teardown();
+    process.stdout.write(`${JSON.stringify({ teardown }, null, 2)}\n`);
+  }
+  return 0;
+}
+
+async function runVerifyLedgerChain(argv: string[]): Promise<number> {
+  const args = parseSubcommandArgs(argv, ['--file', '--format']);
+  const file = args.values.get('--file');
+  if (!file) throw new Error('verify-ledger-chain requires --file <ledger.xdr.gz>.');
+  const format = args.values.get('--format') ?? 'text';
+  if (format !== 'text' && format !== 'json') {
+    throw new Error(`Unknown format "${format}". Expected text or json.`);
+  }
+
+  const report = await new LedgerHashChainVerifier().verifyFile(file);
+  if (format === 'json') {
+    process.stdout.write(`${JSON.stringify(report, null, 2)}\n`);
+  } else {
+    const lines = [
+      `Ledger chain: ${report.ok ? 'PASS' : 'FAIL'}`,
+      `Checked ${report.entriesChecked} entries${
+        report.firstLedgerSeq !== undefined && report.lastLedgerSeq !== undefined
+          ? ` (ledger ${report.firstLedgerSeq}..${report.lastLedgerSeq})`
+          : ''
+      }`,
+    ];
+    for (const issue of report.issues) {
+      lines.push(`- [${issue.kind}] ${issue.message}`);
+    }
+    process.stdout.write(`${lines.join('\n')}\n`);
+  }
+  return report.ok ? 0 : 1;
 }
 
 function requireValue(argv: string[], index: number, flag: string): string {
@@ -3055,7 +6798,6 @@ function requireValue(argv: string[], index: number, flag: string): string {
 function isFormat(value: string): value is Format {
   return (
     value === 'text' ||
-    value === 'summary' ||
     value === 'json' ||
     value === 'ndjson' ||
     value === 'sarif' ||
@@ -3064,30 +6806,34 @@ function isFormat(value: string): value is Format {
     value === 'html' ||
     value === 'checkstyle' ||
     value === 'markdown' ||
-    value === 'sonar' ||
-    value === 'pr-comment'
+    value === 'unix' ||
+    value === 'table-json' ||
+    value === 'syslog' ||
+    value === 'journald' ||
+    value === 'columnar' ||
+    value === 'csv'
   );
 }
 
-function hasJsonFormatFlag(argv: string[]): boolean {
-  for (let i = 0; i < argv.length; i++) {
-    const arg = argv[i] as string;
-    if ((arg === '-f' || arg === '--format') && argv[i + 1] === 'json') {
-      return true;
-    }
-    if (arg === '--format=json' || arg === '-f=json') {
-      return true;
+/** Expands a file or directory into the YAML manifests the auditor should read. */
+async function manifestFiles(path: string): Promise<string[]> {
+  const info = await stat(path);
+  if (info.isFile()) return [path];
+  if (!info.isDirectory()) return [];
+
+  const entries = await readdir(path, { withFileTypes: true });
+  entries.sort((a, b) => a.name.localeCompare(b.name));
+
+  const files: string[] = [];
+  for (const entry of entries) {
+    const child = join(path, entry.name);
+    if (entry.isDirectory()) {
+      files.push(...(await manifestFiles(child)));
+    } else if (entry.isFile() && /\.ya?ml$/i.test(entry.name)) {
+      files.push(child);
     }
   }
-  return false;
-}
-
-function listRules(): string {
-  const width = Math.max(...allRules.map((r) => r.id.length));
-  const lines = allRules.map(
-    (r) => `  ${r.id.padEnd(width)}  ${r.severity.padEnd(7)}  ${r.description}`,
-  );
-  return `${allRules.length} rules\n\n${lines.join('\n')}\n`;
+  return files;
 }
 
 async function readStdin(): Promise<string> {
@@ -3130,6 +6876,360 @@ function message(error: unknown): string {
   return String(error);
 }
 
+/**
+ * Runs a plugin inside the WASI capability sandbox.
+ *
+ * Anything the sandbox denies is reported even though the guest saw only an
+ * errno: a probe for the host filesystem is worth failing the build over, and
+ * the exit code says so (`1`) rather than hiding it in the output.
+ */
+async function runSandboxedPlugin(path: string, fuel: number | undefined): Promise<number> {
+  const bytes = new Uint8Array(await readFile(path));
+  const runner = new WasiSandboxRunner(fuel === undefined ? {} : { fuel });
+
+  try {
+    const result = await runner.run(bytes);
+    process.stdout.write(result.stdout);
+    process.stderr.write(result.stderr);
+    for (const violation of result.violations) {
+      process.stderr.write(`sandbox/violation: ${violation.syscall} — ${violation.detail}\n`);
+    }
+    if (result.violations.length > 0) return 1;
+    return result.exitCode === 0 ? 0 : 1;
+  } catch (error) {
+    if (error instanceof WasiSandboxError) {
+      process.stderr.write(`sandbox/${error.code}: ${error.message}\n`);
+      // A sandbox rejection is a plugin failure; an unreadable or malformed
+      // module is a usage error, the same code as every other bad input.
+      return error.code === 'fuel' || error.code === 'trap' || error.code === 'capability' ? 1 : 2;
+    }
+    throw error;
+  }
+}
+
+const PROFILE_USAGE = `stellar-toml-lint profile-wasm-heap --wasm <file.wasm> [options]
+
+Run a validator plugin repeatedly and report whether its memory stabilises.
+
+OPTIONS
+      --wasm <file>        Module to profile (required)
+      --iterations <n>     Invocations to sample (default 1000)
+      --json               Print the profile as JSON
+      --svg <file>         Write the heap growth curve as SVG
+`;
+
+async function runHeapProfileCommand(argv: string[]): Promise<number> {
+  let wasmPath: string | undefined;
+  let iterations = 1_000;
+  let json = false;
+  let svg: string | undefined;
+
+  for (let i = 0; i < argv.length; i++) {
+    const arg = argv[i] as string;
+    switch (arg) {
+      case '-h':
+      case '--help':
+        process.stdout.write(PROFILE_USAGE);
+        return 0;
+      case '--wasm':
+        wasmPath = argv[++i];
+        break;
+      case '--iterations': {
+        const value = Number(argv[++i]);
+        if (!Number.isInteger(value) || value < 1) {
+          process.stderr.write('--iterations expects a positive integer.\n');
+          return 2;
+        }
+        iterations = value;
+        break;
+      }
+      case '--json':
+        json = true;
+        break;
+      case '--svg':
+        svg = argv[++i];
+        break;
+      default:
+        process.stderr.write(`Unknown option "${arg}".\n\n${PROFILE_USAGE}`);
+        return 2;
+    }
+  }
+
+  if (wasmPath === undefined) {
+    process.stderr.write(`profile-wasm-heap needs --wasm <file.wasm>.\n\n${PROFILE_USAGE}`);
+    return 2;
+  }
+
+  try {
+    const runtime = wasmRuntime();
+    const compiled = await runtime.compile(new Uint8Array(await readFile(wasmPath)));
+    const pending = runtime.Module.imports(compiled);
+    if (pending.length > 0) {
+      throw new Error(
+        `Module imports ${pending.map((entry) => `${entry.module}.${entry.name}`).join(', ')}; profile-wasm-heap runs self-contained modules only.`,
+      );
+    }
+
+    const instance = await runtime.instantiate(compiled, {});
+    const memory = instance.exports['memory'];
+    if (!isWasmMemory(memory)) {
+      throw new Error('Module exports no memory, so there is no heap to sample.');
+    }
+
+    const entry = ['run', '_start', 'main']
+      .map((name) => instance.exports[name])
+      .find((candidate) => typeof candidate === 'function') as (() => unknown) | undefined;
+    if (entry === undefined) {
+      throw new Error('Module exports no entry point. Expected run, _start, or main.');
+    }
+
+    const profiler = new WasmHeapProfiler();
+    const profile = await profiler.profile(
+      () => {
+        entry();
+      },
+      () => memory.buffer.byteLength,
+      iterations,
+    );
+
+    process.stdout.write(
+      json ? `${JSON.stringify(profile, null, 2)}\n` : profiler.formatReport(profile),
+    );
+    if (svg !== undefined) await writeFile(svg, profiler.renderGrowthCurve(profile));
+
+    return profile.leaked ? 1 : 0;
+  } catch (error) {
+    process.stderr.write(`${message(error)}\n`);
+    return 2;
+  }
+}
+
+/** `stellar-toml-lint monitor-sponsor --account <pubkey> [--horizon <url>] [--surge-txs <n>] [--buffer <xlm>] [--slack <url>] [--discord <url>] [--pagerduty <url>] [--pagerduty-key <key>]` */
+async function monitorSponsor(argv: string[]): Promise<number> {
+  let account: string | undefined;
+  let horizon = DEFAULT_HORIZON_URL;
+  let surgeTxs = '10000';
+  let buffer = '100';
+  const targets: {
+    slack?: string;
+    discord?: string;
+    pagerduty?: string;
+    pagerdutyRoutingKey?: string;
+  } = {};
+
+  for (let i = 0; i < argv.length; i++) {
+    const arg = argv[i] as string;
+    if (arg === '-h' || arg === '--help') {
+      process.stdout.write(
+        `Usage: stellar-toml-lint monitor-sponsor --account <pubkey> [--horizon <url>] [--surge-txs <count>] [--buffer <xlm>] [--slack <url>] [--discord <url>] [--pagerduty <url>] [--pagerduty-key <key>]\n`,
+      );
+      return 0;
+    } else if (arg === '--account') {
+      account = requireValue(argv, ++i, arg);
+    } else if (arg === '--horizon') {
+      horizon = requireValue(argv, ++i, arg);
+    } else if (arg === '--surge-txs') {
+      surgeTxs = requireValue(argv, ++i, arg);
+    } else if (arg === '--buffer') {
+      buffer = requireValue(argv, ++i, arg);
+    } else if (arg === '--slack') {
+      targets.slack = requireValue(argv, ++i, arg);
+    } else if (arg === '--discord') {
+      targets.discord = requireValue(argv, ++i, arg);
+    } else if (arg === '--pagerduty') {
+      targets.pagerduty = requireValue(argv, ++i, arg);
+    } else if (arg === '--pagerduty-key') {
+      targets.pagerdutyRoutingKey = requireValue(argv, ++i, arg);
+    } else {
+      process.stderr.write(`Unknown option "${arg}".\n`);
+      return 2;
+    }
+  }
+
+  if (account === undefined) {
+    process.stderr.write('monitor-sponsor requires --account <pubkey>.\n');
+    return 2;
+  }
+
+  const surgeCount = Number.parseInt(surgeTxs, 10);
+  const balanceBuffer = Number.parseFloat(buffer);
+  if (!Number.isFinite(surgeCount) || surgeCount < 1) {
+    process.stderr.write('--surge-txs must be a positive integer.\n');
+    return 2;
+  }
+  if (!Number.isFinite(balanceBuffer) || balanceBuffer < 0) {
+    process.stderr.write('--buffer must be a non-negative number.\n');
+    return 2;
+  }
+
+  try {
+    process.stdout.write(`Querying Horizon for sponsor account: ${account}...\n`);
+    const watchdog = new SponsorshipPoolWatchdog({
+      horizonUrl: horizon,
+      balanceBufferXlm: balanceBuffer,
+      targets,
+    });
+    const result = await watchdog.monitor(account, { surgeTransactionCount: surgeCount });
+
+    process.stdout.write('\n--- Sponsorship Pool Watchdog Report ---\n');
+    process.stdout.write(`Account ID               : ${result.state.accountId}\n`);
+    process.stdout.write(`Spendable Balance (XLM)  : ${result.state.balanceXlm.toFixed(4)}\n`);
+    process.stdout.write(`Sponsored Entries        : ${result.state.sponsoredEntriesCount}\n`);
+    process.stdout.write(`Surge Simulation Txs     : ${result.simulation.surgeTransactionCount}\n`);
+    process.stdout.write(
+      `Projected Post-Surge XLM : ${result.simulation.projectedBalanceAfterSurgeXlm.toFixed(4)}\n`,
+    );
+    process.stdout.write(
+      `Depletion Timeline (hrs) : ${result.simulation.depletionHours !== null ? result.simulation.depletionHours.toFixed(2) : 'N/A'}\n`,
+    );
+    process.stdout.write(`Health Status            : ${result.severity.toUpperCase()}\n`);
+    process.stdout.write(`Alert Deliveries Sent    : ${result.deliveries.length}\n`);
+
+    if (result.severity === 'critical') {
+      process.stderr.write(
+        '\n[!] CRITICAL: Sponsorship pool reserve is critically low or exhausted!\n',
+      );
+      return 1;
+    }
+    if (result.severity === 'warning') {
+      process.stderr.write(
+        '\n[!] WARNING: Sponsorship pool reserve is approaching warning threshold.\n',
+      );
+      return 0;
+    }
+    process.stdout.write('\n[✓] Sponsor account reserve is healthy.\n');
+    return 0;
+  } catch (error) {
+    process.stderr.write(`Error monitoring sponsor account: ${message(error)}\n`);
+    return 2;
+  }
+}
+
+async function generateGraphqlCommand(args: string[]): Promise<number> {
+  let tomlPath: string | undefined;
+  let outPath: string | undefined;
+  for (let i = 0; i < args.length; i++) {
+    const arg = args[i]!;
+    if (arg === '--out' && args[i + 1]) outPath = args[++i];
+    else if (!arg.startsWith('-') && !tomlPath) tomlPath = arg;
+  }
+  if (!tomlPath) {
+    process.stderr.write(
+      'Usage: stellar-toml-lint generate-graphql <stellar.toml> [--out <schema.graphql>]\n',
+    );
+    return 2;
+  }
+  const source = await readFile(tomlPath, 'utf8');
+  const { parse } = await import('smol-toml');
+  const doc = parse(source) as Record<string, unknown>;
+  const result = generateGraphqlSchema(doc);
+  if (outPath) {
+    await mkdir(dirname(resolve(outPath)), { recursive: true });
+    await writeFile(outPath, result, 'utf8');
+    process.stdout.write(`Wrote GraphQL SDL to ${outPath}\n`);
+  } else {
+    process.stdout.write(result);
+  }
+  return 0;
+}
+
+async function generateProtoCommand(args: string[]): Promise<number> {
+  let tomlPath: string | undefined;
+  let packageName: string | undefined;
+  let outPath: string | undefined;
+  for (let i = 0; i < args.length; i++) {
+    const arg = args[i]!;
+    if (arg === '--package' && args[i + 1]) packageName = args[++i];
+    else if (arg === '--out' && args[i + 1]) outPath = args[++i];
+    else if (!arg.startsWith('-') && !tomlPath) tomlPath = arg;
+  }
+  let doc: Record<string, unknown> = {};
+  if (tomlPath) {
+    const source = await readFile(tomlPath, 'utf8');
+    const { parse } = await import('smol-toml');
+    doc = parse(source) as Record<string, unknown>;
+  }
+  const result = generateProtobuf(doc, packageName);
+  if (outPath) {
+    await mkdir(dirname(resolve(outPath)), { recursive: true });
+    await writeFile(outPath, result, 'utf8');
+    process.stdout.write(`Wrote Protobuf definition to ${outPath}\n`);
+  } else {
+    process.stdout.write(result);
+  }
+  return 0;
+}
+
+async function generateSdkCommand(args: string[]): Promise<number> {
+  let tomlPath: string | undefined;
+  let lang = 'ts';
+  let outPath: string | undefined;
+  let force = false;
+  for (let i = 0; i < args.length; i++) {
+    const arg = args[i]!;
+    if (arg === '--lang' && args[i + 1]) lang = args[++i]!;
+    else if (arg === '--out' && args[i + 1]) outPath = args[++i];
+    else if (arg === '--force') force = true;
+    else if (!arg.startsWith('-') && !tomlPath) tomlPath = arg;
+  }
+  if (!tomlPath) {
+    process.stderr.write(
+      'Usage: stellar-toml-lint generate-sdk <stellar.toml> --lang ts|go|rust|python [--out <file>] [--force]\n',
+    );
+    return 2;
+  }
+  const source = await readFile(tomlPath, 'utf8');
+  const { parse } = await import('smol-toml');
+  const doc = parse(source) as Record<string, unknown>;
+  let result: string;
+  try {
+    result = generateSdkStubs(doc, lang, force);
+  } catch (e) {
+    process.stderr.write(`${(e as Error).message}\n`);
+    return 1;
+  }
+  if (outPath) {
+    await mkdir(dirname(resolve(outPath)), { recursive: true });
+    await writeFile(outPath, result, 'utf8');
+    process.stdout.write(`Wrote ${lang} SDK stubs to ${outPath}\n`);
+  } else {
+    process.stdout.write(result);
+  }
+  return 0;
+}
+
+async function generateAsyncapiCommand(args: string[]): Promise<number> {
+  let tomlPath: string | undefined;
+  let format: 'yaml' | 'json' = 'yaml';
+  let outPath: string | undefined;
+  for (let i = 0; i < args.length; i++) {
+    const arg = args[i]!;
+    if (arg === '--format' && args[i + 1]) {
+      const v = args[++i]!;
+      if (v === 'json' || v === 'yaml') format = v;
+    } else if (arg === '--out' && args[i + 1]) outPath = args[++i];
+    else if (!arg.startsWith('-') && !tomlPath) tomlPath = arg;
+  }
+  if (!tomlPath) {
+    process.stderr.write(
+      'Usage: stellar-toml-lint generate-asyncapi <stellar.toml> [--format json|yaml] [--out <file>]\n',
+    );
+    return 2;
+  }
+  const source = await readFile(tomlPath, 'utf8');
+  const { parse } = await import('smol-toml');
+  const doc = parse(source) as Record<string, unknown>;
+  const result = generateAsyncApi(doc, format);
+  if (outPath) {
+    await mkdir(dirname(resolve(outPath)), { recursive: true });
+    await writeFile(outPath, result, 'utf8');
+    process.stdout.write(`Wrote AsyncAPI (${format}) to ${outPath}\n`);
+  } else {
+    process.stdout.write(result);
+  }
+  return 0;
+}
+
 main(process.argv.slice(2))
   .then((code) => {
     process.exitCode = code;
@@ -3139,47 +7239,6 @@ main(process.argv.slice(2))
     process.exitCode = 2;
   });
 
-/**
- * Handles `--install-hook` and `--uninstall-hook`.
- *
- * The generated hook is intentionally not run here: it is verified by the
- * test suite against a throwaway repository, not by the installer pretending
- * the hook it just wrote works.
- */
-async function runHookCommand(cli: Cli): Promise<number> {
-  if (cli.uninstallHook !== undefined) {
-    const result = await uninstallHook(cli.uninstallHook);
-    if (!result.present) {
-      process.stdout.write(`No ${cli.uninstallHook} hook installed at ${result.path}\n`);
-      return 0;
-    }
-    if (!result.removed) {
-      process.stderr.write(
-        `${result.path} is not a stellar-toml-lint hook; leaving it untouched. Remove it by hand if that is what you want.\n`,
-      );
-      return 1;
-    }
-    process.stdout.write(`Removed the ${cli.uninstallHook} hook from ${result.path}\n`);
-    if (result.restored !== undefined) {
-      process.stdout.write(`Restored the previous hook from ${result.path}${BACKUP_SUFFIX}\n`);
-    }
-    return 0;
-  }
-
-  const name = cli.installHook;
-  if (name === undefined) return 0;
-
-  const result = await installHook(name);
-  process.stdout.write(`Installed the ${name} hook at ${result.path}\n`);
-  if (result.backedUp !== undefined) {
-    process.stdout.write(`Preserved the existing hook at ${result.backedUp}\n`);
-  }
-  process.stdout.write(
-    'The hook runs $STELLAR_TOML_LINT; set it to pin the exact version your CI uses.\n',
-  );
-  return 0;
-}
-
 async function watchFiles(
   paths: string[],
   cli: Cli,
@@ -3187,37 +7246,686 @@ async function watchFiles(
   runLint: (cli: Cli, color: boolean) => Promise<number>,
 ) {
   await runLint(cli, color);
-  const watchState = await startSmartWatch(paths, {
-    runOffline: (changedPaths) =>
-      runLint(
-        {
-          ...cli,
-          paths: changedPaths,
-          checkNetwork: false,
-          checkContracts: false,
-          checkParity: false,
-          followLinks: false,
-        },
-        color,
-      ),
-    ...(cli.checkNetwork
-      ? { runNetwork: (changedPaths: string[]) => runLint({ ...cli, paths: changedPaths }, color) }
-      : {}),
-    onRun: (phase, changedPaths) => {
-      if (process.stdout.isTTY) process.stdout.write('\x1Bc');
-      process.stdout.write(`Watch mode: ${phase} checks for ${changedPaths.join(', ')}\n`);
-    },
-    onError: (path, error) => {
-      const detail = error instanceof Error ? error.message : String(error);
-      process.stderr.write(`Warning: Watcher error on ${path}: ${detail}\n`);
-    },
-  });
+
+  for (const path of paths) {
+    if (path === '-') continue; // can't watch stdin
+    let timer: NodeJS.Timeout | null = null;
+    try {
+      const watcher = watch(path, () => {
+        if (timer) clearTimeout(timer);
+        timer = setTimeout(async () => {
+          timer = null;
+          if (process.stdout.isTTY) process.stdout.write('\x1Bc');
+          await runLint(cli, color);
+        }, 100);
+      });
+      watcher.on('error', (error) => {
+        process.stderr.write(`Warning: Watcher error on ${path}: ${error.message}\n`);
+      });
+    } catch (error) {
+      const e = error as Error;
+      process.stderr.write(`Warning: Could not watch ${path}: ${e.message}\n`);
+    }
+  }
 
   // Wait indefinitely, exit on SIGINT
   return new Promise<number>(() => {
-    process.on('SIGINT', () => {
-      watchState.close();
-      process.exit(0);
-    });
+    process.on('SIGINT', () => process.exit(0));
   });
+}
+
+async function forensicsCommand(args: string[]): Promise<number> {
+  let filePath: string | undefined;
+  let dirPath: string | undefined;
+  let since: string | undefined;
+  let format: TimelineFormat = 'table';
+
+  for (let i = 0; i < args.length; i++) {
+    const arg = args[i]!;
+    if (arg === '--file' && i + 1 < args.length) {
+      filePath = args[++i];
+    } else if (arg === '--dir' && i + 1 < args.length) {
+      dirPath = args[++i];
+    } else if (arg === '--since' && i + 1 < args.length) {
+      since = args[++i];
+    } else if (arg === '--format' && i + 1 < args.length) {
+      const next = args[++i];
+      if (next !== 'table' && next !== 'markdown' && next !== 'json') {
+        process.stderr.write(`Unsupported format "${next}". Expected table, markdown, or json.\n`);
+        return 2;
+      }
+      format = next;
+    } else if (arg === '--json') {
+      format = 'json';
+    } else {
+      process.stderr.write(
+        `Unknown option ${arg} for forensics\nUsage: stellar-toml-lint forensics --file <stellar.toml> [--dir <snapshots-dir>] [--since <date>] [--format table|markdown|json]\n`,
+      );
+      return 2;
+    }
+  }
+
+  if (!filePath && !dirPath) {
+    process.stderr.write('Missing --file <stellar.toml> or --dir <snapshots-dir> for forensics.\n');
+    return 2;
+  }
+
+  try {
+    const forensics = new TomlTimelineForensics();
+    const report = dirPath
+      ? forensics.analyzeArchiveDirectory(dirPath)
+      : forensics.analyzeGitHistory(filePath!, { since });
+    process.stdout.write(forensics.formatReport(report, format));
+    return report.silentSwapCount > 0 ? 1 : 0;
+  } catch (err) {
+    process.stderr.write(`Forensics error: ${message(err)}\n`);
+    return 2;
+  }
+}
+
+async function aggregatePrivateCommand(args: string[]): Promise<number> {
+  let inputPath: string | undefined;
+  let epsilon = 1.0;
+  let delta = 1e-5;
+  let seed: number | undefined;
+  let format: 'json' | 'text' = 'json';
+
+  for (let i = 0; i < args.length; i++) {
+    const arg = args[i]!;
+    if (arg === '--input' && i + 1 < args.length) {
+      inputPath = args[++i];
+    } else if (arg === '--epsilon' && i + 1 < args.length) {
+      epsilon = Number(args[++i]);
+    } else if (arg === '--delta' && i + 1 < args.length) {
+      delta = Number(args[++i]);
+    } else if (arg === '--seed' && i + 1 < args.length) {
+      seed = Number(args[++i]);
+    } else if (arg === '--format' && i + 1 < args.length) {
+      const next = args[++i];
+      if (next !== 'json' && next !== 'text') {
+        process.stderr.write(`Unsupported format "${next}". Expected json or text.\n`);
+        return 2;
+      }
+      format = next;
+    } else {
+      process.stderr.write(
+        `Unknown option ${arg} for aggregate-private\nUsage: stellar-toml-lint aggregate-private --input <batch.json> --epsilon <number> [--delta <number>] [--seed <number>] [--format json|text]\n`,
+      );
+      return 2;
+    }
+  }
+
+  if (!inputPath) {
+    process.stderr.write('Missing --input <batch.json> for aggregate-private.\n');
+    return 2;
+  }
+
+  try {
+    const raw = await readFile(resolve(inputPath), 'utf8');
+    const parsed: unknown = JSON.parse(raw);
+    const records: AnchorTelemetryRecord[] = Array.isArray(parsed)
+      ? (parsed as AnchorTelemetryRecord[])
+      : typeof parsed === 'object' &&
+          parsed !== null &&
+          Array.isArray((parsed as { records?: unknown }).records)
+        ? (parsed as { records: AnchorTelemetryRecord[] }).records
+        : [];
+
+    const aggregator = new DifferentialPrivacyAggregator({ epsilon, delta, seed });
+    const report = aggregator.aggregateBatch(records);
+    if (format === 'text') {
+      process.stdout.write(formatPrivateReportText(report));
+    } else {
+      process.stdout.write(`${JSON.stringify(report, null, 2)}\n`);
+    }
+    return 0;
+  } catch (err) {
+    process.stderr.write(`Aggregate-private error: ${message(err)}\n`);
+    return 2;
+  }
+}
+
+async function runHistorySubcommand(argv: string[]): Promise<number> {
+  const action = argv[0];
+  const rest = argv.slice(1);
+  const args = parseSubcommandArgs(rest, [
+    '--domain',
+    '--db',
+    '--window',
+    '--retain-days',
+    '--format',
+    '--file',
+  ]);
+  const dbPath = args.values.get('--db') ?? join(process.cwd(), '.stellar-toml-audit.db');
+  const format = args.values.get('--format') ?? 'text';
+  const warehouse = new AuditHistoryWarehouse({ dbPath });
+  await warehouse.init();
+
+  try {
+    if (action === 'record') {
+      const file = args.values.get('--file') ?? args.positionals[0] ?? DEFAULT_PATH;
+      const domain = args.values.get('--domain') ?? basename(file);
+      const content = await readFile(file, 'utf8');
+      const result = lint(content, { domain });
+      const snapshot = warehouse.recordRun({ domain, file, content, result });
+      if (format === 'json') {
+        process.stdout.write(`${JSON.stringify(snapshot, null, 2)}\n`);
+      } else {
+        process.stdout.write(
+          `Recorded run #${snapshot.id} for ${snapshot.domain} (score: ${snapshot.readinessScore}, errors: ${snapshot.errorCount}, warnings: ${snapshot.warningCount})\n`,
+        );
+      }
+      return 0;
+    }
+
+    if (action === 'trend') {
+      const domain = args.values.get('--domain');
+      if (!domain) throw new Error('history trend requires --domain <domain>.');
+      const rawWindow = args.values.get('--window') ?? '30d';
+      const windowVal: TrendWindow =
+        rawWindow === '7d' || rawWindow === '30d' || rawWindow === '90d'
+          ? rawWindow
+          : Number(rawWindow);
+      const trend = warehouse.getScoreTrend(domain, windowVal);
+      const regression = warehouse.detectRegression(domain);
+      if (format === 'json') {
+        process.stdout.write(`${JSON.stringify({ trend, regression }, null, 2)}\n`);
+      } else {
+        process.stdout.write(renderTrendText(trend, regression));
+      }
+      return regression.detected ? 1 : 0;
+    }
+
+    if (action === 'prune') {
+      const retainDays = Number(args.values.get('--retain-days') ?? '90');
+      const deleted = warehouse.prune(retainDays);
+      if (format === 'json') {
+        process.stdout.write(`${JSON.stringify({ deleted, retainDays }, null, 2)}\n`);
+      } else {
+        process.stdout.write(`Pruned ${deleted} audit run(s) older than ${retainDays} day(s).\n`);
+      }
+      return 0;
+    }
+
+    throw new Error(`Unknown history action "${action ?? ''}". Expected record, trend, or prune.`);
+  } finally {
+    warehouse.close();
+  }
+}
+
+async function runExportDdlSubcommand(argv: string[]): Promise<number> {
+  const args = parseSubcommandArgs(argv, ['--dialect']);
+  const dialect = (args.values.get('--dialect') ?? 'duckdb') as SqlDialect;
+  const exporter = new ColumnarAnalyticsExporter();
+  process.stdout.write(exporter.generateDdl(dialect));
+  return 0;
+}
+
+async function runLeaderboardSubcommand(argv: string[]): Promise<number> {
+  const args = parseSubcommandArgs(argv, ['--input', '--format', '--policy']);
+  const inputPath = args.values.get('--input');
+  if (!inputPath) {
+    throw new Error('leaderboard requires --input <batch-results.json>.');
+  }
+  const format = args.values.get('--format') ?? 'md';
+  const raw = JSON.parse(await readFile(inputPath, 'utf8')) as AnchorBatchInput[];
+
+  let weights: Partial<PillarWeights> | undefined;
+  const policyPath = args.values.get('--policy');
+  if (policyPath) {
+    const policy = JSON.parse(await readFile(policyPath, 'utf8')) as {
+      weights?: Partial<PillarWeights>;
+    };
+    weights = policy.weights;
+  }
+
+  const aggregator = new EcosystemLeaderboardAggregator({ weights });
+  const report = aggregator.aggregate(raw);
+
+  if (format === 'json') {
+    process.stdout.write(aggregator.renderJson(report));
+  } else if (format === 'html') {
+    process.stdout.write(aggregator.renderHtml(report));
+  } else {
+    process.stdout.write(aggregator.renderMarkdown(report));
+  }
+  return 0;
+}
+
+async function runAttestSubcommand(argv: string[]): Promise<number> {
+  const action = argv[0];
+  const rest = argv.slice(1);
+  const engine = new SignedAttestationEngine();
+
+  if (action === 'sign') {
+    const args = parseSubcommandArgs(rest, [
+      '--file',
+      '--key-file',
+      '--domain',
+      '--preset',
+      '--ttl',
+      '--format',
+    ]);
+    const file = args.values.get('--file') ?? args.positionals[0] ?? DEFAULT_PATH;
+    const keyFile = args.values.get('--key-file');
+    const envKey = process.env.STELLAR_TOML_LINT_ATTEST_KEY;
+    const privateKey = keyFile ? await readFile(keyFile, 'utf8') : envKey;
+    if (!privateKey) {
+      throw new Error(
+        'attest sign requires a signing key via STELLAR_TOML_LINT_ATTEST_KEY env var or --key-file <path>.',
+      );
+    }
+
+    const tomlContent = await readFile(file, 'utf8');
+    const domain = args.values.get('--domain') ?? basename(file);
+    const preset = args.values.get('--preset') ?? 'default';
+    const ttlSeconds = args.values.get('--ttl') ? Number(args.values.get('--ttl')) : undefined;
+    const result = lint(tomlContent, { domain });
+    const errorCount = result.diagnostics.filter((d) => d.severity === 'error').length;
+    const warningCount = result.diagnostics.filter((d) => d.severity === 'warning').length;
+
+    const receipt = engine.sign({
+      tomlContent,
+      linterVersion: VERSION,
+      preset,
+      passed: result.ok,
+      errorCount,
+      warningCount,
+      subjectDomain: domain,
+      ttlSeconds,
+      privateKey,
+    });
+
+    const format = args.values.get('--format') ?? 'json';
+    if (format === 'text') {
+      process.stdout.write(`${receipt.jws}\n`);
+    } else {
+      process.stdout.write(`${JSON.stringify(receipt, null, 2)}\n`);
+    }
+    return 0;
+  }
+
+  if (action === 'verify') {
+    const args = parseSubcommandArgs(rest, ['--receipt', '--file', '--pubkey', '--format']);
+    const receiptArg = args.values.get('--receipt');
+    const file = args.values.get('--file');
+    const pubkeyArg = args.values.get('--pubkey');
+    if (!receiptArg || !file || !pubkeyArg) {
+      throw new Error(
+        'attest verify requires --receipt <jws>, --file <stellar.toml>, and --pubkey <key>.',
+      );
+    }
+
+    let jws = receiptArg;
+    if (!receiptArg.includes('.')) {
+      jws = (await readFile(receiptArg, 'utf8')).trim();
+    }
+    let publicKey = pubkeyArg;
+    if (
+      !pubkeyArg.startsWith('G') &&
+      !pubkeyArg.startsWith('-----BEGIN') &&
+      !pubkeyArg.startsWith('{')
+    ) {
+      publicKey = (await readFile(pubkeyArg, 'utf8')).trim();
+    }
+
+    const tomlContent = await readFile(file, 'utf8');
+    const verification = engine.verify({ jws, tomlContent, publicKey });
+    const format = args.values.get('--format') ?? 'json';
+    if (format === 'text') {
+      process.stdout.write(
+        verification.valid
+          ? `VALID attestation for ${verification.payload?.subjectDomain}\n`
+          : `INVALID attestation: ${verification.reason}\n`,
+      );
+    } else {
+      process.stdout.write(`${JSON.stringify(verification, null, 2)}\n`);
+    }
+    return verification.valid ? 0 : 1;
+  }
+
+  throw new Error(`Unknown attest action "${action ?? ''}". Expected sign or verify.`);
+}
+
+async function generateTerraformCommand(args: string[]): Promise<number> {
+  let tomlPath: string | undefined;
+  let provider: TerraformCloudProvider = 'aws';
+  let outPath: string | undefined;
+  let domain: string | undefined;
+
+  for (let i = 0; i < args.length; i++) {
+    const arg = args[i]!;
+    if (arg === '--provider' && args[i + 1]) {
+      const val = args[++i]!;
+      if (val !== 'aws' && val !== 'cloudflare' && val !== 'gcp') {
+        process.stderr.write(
+          `Error: Unsupported provider "${val}". Expected aws, cloudflare, or gcp.\n`,
+        );
+        return 2;
+      }
+      provider = val;
+    } else if (arg === '--out' && args[i + 1]) {
+      outPath = args[++i];
+    } else if (arg === '--domain' && args[i + 1]) {
+      domain = args[++i];
+    } else if (!arg.startsWith('-') && !tomlPath) {
+      tomlPath = arg;
+    }
+  }
+
+  if (!tomlPath) {
+    process.stderr.write(
+      'Usage: stellar-toml-lint generate-terraform <stellar.toml> --provider <aws|cloudflare|gcp> [--out <file>]\n',
+    );
+    return 2;
+  }
+
+  const source = await readFile(tomlPath, 'utf8');
+  const generator = new TerraformHclGenerator();
+  const result = generator.generateFromToml(source, { provider, domain });
+
+  if (outPath) {
+    await mkdir(dirname(resolve(outPath)), { recursive: true });
+    await writeFile(outPath, result.hcl, 'utf8');
+    process.stdout.write(`Wrote Terraform HCL (${provider}) to ${outPath}\n`);
+  } else {
+    process.stdout.write(result.hcl);
+  }
+  return result.sanityCheck.valid ? 0 : 1;
+}
+
+async function serveRpcCommand(args: string[]): Promise<number> {
+  let port = 8787;
+  let host = '127.0.0.1';
+  let bearerToken: string | undefined;
+  let maxBodyBytes: number | undefined;
+  let maxBatchSize: number | undefined;
+
+  for (let i = 0; i < args.length; i++) {
+    const arg = args[i]!;
+    if (arg === '--port' && args[i + 1]) {
+      port = Number(args[++i]);
+    } else if (arg === '--host' && args[i + 1]) {
+      host = args[++i]!;
+    } else if (arg === '--token' && args[i + 1]) {
+      bearerToken = args[++i];
+    } else if (arg === '--max-body-bytes' && args[i + 1]) {
+      maxBodyBytes = Number(args[++i]);
+    } else if (arg === '--max-batch-size' && args[i + 1]) {
+      maxBatchSize = Number(args[++i]);
+    }
+  }
+
+  const server = new JsonRpcLintServer({
+    host,
+    port,
+    bearerToken,
+    maxBodyBytes,
+    maxBatchSize,
+  });
+  const bound = await server.start();
+  process.stdout.write(
+    `stellar-toml-lint JSON-RPC 2.0 server listening on http://${bound.host}:${bound.port}\n`,
+  );
+
+  return new Promise<number>((resolveExit) => {
+    const shutdown = () => {
+      void server.stop().then(() => resolveExit(0));
+    };
+    process.once('SIGINT', shutdown);
+    process.once('SIGTERM', shutdown);
+  });
+}
+
+async function generateCollectionCommand(args: string[]): Promise<number> {
+  let tomlPath: string | undefined;
+  let format: CollectionFormat = 'postman';
+  let outPath: string | undefined;
+  let deterministic = false;
+
+  for (let i = 0; i < args.length; i++) {
+    const arg = args[i]!;
+    if (arg === '--format' && args[i + 1]) {
+      const val = args[++i]!;
+      if (val !== 'postman' && val !== 'bruno') {
+        process.stderr.write(`Error: Unsupported format "${val}". Expected postman or bruno.\n`);
+        return 2;
+      }
+      format = val;
+    } else if (arg === '--out' && args[i + 1]) {
+      outPath = args[++i];
+    } else if (arg === '--deterministic') {
+      deterministic = true;
+    } else if (!arg.startsWith('-') && !tomlPath) {
+      tomlPath = arg;
+    }
+  }
+
+  if (!tomlPath) {
+    process.stderr.write(
+      'Usage: stellar-toml-lint generate-collection <stellar.toml> --format postman|bruno [--out <path>] [--deterministic]\n',
+    );
+    return 2;
+  }
+
+  const source = await readFile(tomlPath, 'utf8');
+  const exporter = new ApiCollectionExporter();
+
+  if (format === 'postman') {
+    const collection = exporter.exportPostmanFromToml(source, { deterministic });
+    const json = JSON.stringify(collection, null, 2) + '\n';
+    if (outPath) {
+      await mkdir(dirname(resolve(outPath)), { recursive: true });
+      await writeFile(outPath, json, 'utf8');
+      process.stdout.write(`Wrote Postman v2.1 collection to ${outPath}\n`);
+    } else {
+      process.stdout.write(json);
+    }
+    return 0;
+  }
+
+  const workspace = exporter.exportBrunoFromToml(source, { deterministic });
+  if (outPath) {
+    const files = exporter.writeBrunoWorkspace(workspace, outPath);
+    process.stdout.write(`Wrote ${files.length} Bruno workspace files to ${outPath}\n`);
+  } else {
+    process.stdout.write(JSON.stringify(workspace, null, 2) + '\n');
+  }
+  return 0;
+}
+
+async function verifyDeepLinksCommand(args: string[]): Promise<number> {
+  let domain: string | undefined;
+  let asJson = false;
+
+  for (let i = 0; i < args.length; i++) {
+    const arg = args[i]!;
+    if (arg === '--domain' && args[i + 1]) {
+      domain = args[++i];
+    } else if (arg === '--json') {
+      asJson = true;
+    }
+  }
+
+  if (!domain) {
+    process.stderr.write('Usage: stellar-toml-lint verify-deeplinks --domain <domain> [--json]\n');
+    return 2;
+  }
+
+  const verifier = new MobileDeepLinkVerifier();
+  const result = await verifier.verify(domain);
+
+  if (asJson) {
+    process.stdout.write(JSON.stringify(result, null, 2) + '\n');
+  } else {
+    process.stdout.write(
+      `Deep-link verification for ${result.domain}: ${result.valid ? 'PASS' : 'FAIL'}\n`,
+    );
+    process.stdout.write(
+      `  Android (${result.android.url}): ${result.android.valid ? 'OK' : 'FAIL'}\n`,
+    );
+    process.stdout.write(`  iOS     (${result.ios.url}): ${result.ios.valid ? 'OK' : 'FAIL'}\n`);
+    for (const d of result.diagnostics) {
+      process.stdout.write(
+        `  [${d.severity.toUpperCase()}] (${d.platform}) ${d.code}: ${d.message}\n`,
+      );
+    }
+  }
+
+  return result.valid ? 0 : 1;
+}
+
+async function initCommand(args: string[]): Promise<number> {
+  let profile: string | undefined;
+  let nonInteractive = false;
+  let answersFile: string | undefined;
+  let outputPath = 'stellar.toml';
+  let force = false;
+
+  for (let i = 0; i < args.length; i++) {
+    const arg = args[i]!;
+    if (arg === '--help' || arg === '-h') {
+      process.stdout.write(
+        'Usage: stellar-toml-lint init [--profile <anchor-sep24|anchor-sep31|validator|soroban-issuer>] [--non-interactive] [--answers <file.json>] [--out <path>] [--force]\n',
+      );
+      return 0;
+    }
+    if (arg === '--profile') {
+      profile = requireValue(args, ++i, arg);
+    } else if (arg === '--non-interactive') {
+      nonInteractive = true;
+    } else if (arg === '--answers') {
+      answersFile = requireValue(args, ++i, arg);
+    } else if (arg === '--out' || arg === '-o') {
+      outputPath = requireValue(args, ++i, arg);
+    } else if (arg === '--force') {
+      force = true;
+    } else {
+      process.stderr.write(`Unknown option for init: ${arg}\n`);
+      return 2;
+    }
+  }
+
+  if (profile !== undefined && !isWizardProfile(profile)) {
+    process.stderr.write(
+      `Invalid profile "${profile}". Expected one of: ${WIZARD_PROFILES.join(', ')}.\n`,
+    );
+    return 2;
+  }
+
+  try {
+    const wizard = new TomlInitWizard();
+    const res = await wizard.run({
+      ...(profile !== undefined ? { profile } : {}),
+      nonInteractive,
+      ...(answersFile !== undefined ? { answersFile } : {}),
+      outputPath,
+      force,
+    });
+    process.stdout.write(`Generated ${res.profile} stellar.toml at ${res.outputPath}\n`);
+    return 0;
+  } catch (error) {
+    process.stderr.write(`${message(error)}\n`);
+    return 2;
+  }
+}
+
+async function generateDashboardsCommand(args: string[]): Promise<number> {
+  let tomlPath: string | undefined;
+  let target: string | undefined;
+  let outPath: string | undefined;
+
+  for (let i = 0; i < args.length; i++) {
+    const arg = args[i]!;
+    if (arg === '--help' || arg === '-h') {
+      process.stdout.write(
+        'Usage: stellar-toml-lint generate-dashboards <stellar.toml> --target <grafana|datadog|otel-collector> [--out <path>]\n',
+      );
+      return 0;
+    }
+    if (arg === '--target') {
+      target = requireValue(args, ++i, arg);
+    } else if (arg === '--out' || arg === '-o') {
+      outPath = requireValue(args, ++i, arg);
+    } else if (!arg.startsWith('-') && tomlPath === undefined) {
+      tomlPath = arg;
+    } else {
+      process.stderr.write(`Unknown option for generate-dashboards: ${arg}\n`);
+      return 2;
+    }
+  }
+
+  if (!tomlPath) {
+    process.stderr.write('Missing required <stellar.toml> path for generate-dashboards.\n');
+    return 2;
+  }
+  if (!target || !isDashboardTarget(target)) {
+    process.stderr.write(
+      `Invalid or missing --target. Expected one of: ${DASHBOARD_TARGETS.join(', ')}.\n`,
+    );
+    return 2;
+  }
+
+  try {
+    const raw = await readFile(tomlPath, 'utf8');
+    const generator = new ObservabilityDashboardGenerator();
+    const rendered = generator.generate(raw, target);
+    if (outPath) {
+      await mkdir(dirname(outPath), { recursive: true });
+      await writeFile(outPath, rendered, 'utf8');
+      process.stdout.write(`Wrote ${target} dashboard artifact to ${outPath}\n`);
+    } else {
+      process.stdout.write(rendered);
+    }
+    return 0;
+  } catch (error) {
+    process.stderr.write(`${message(error)}\n`);
+    return 2;
+  }
+}
+
+async function exportSchemaCommand(args: string[]): Promise<number> {
+  let format: string | undefined;
+  let outPath: string | undefined;
+
+  for (let i = 0; i < args.length; i++) {
+    const arg = args[i]!;
+    if (arg === '--help' || arg === '-h') {
+      process.stdout.write(
+        'Usage: stellar-toml-lint export-schema --format <cue|dhall> [--out <path>]\n',
+      );
+      return 0;
+    }
+    if (arg === '--format') {
+      format = requireValue(args, ++i, arg);
+    } else if (arg === '--out' || arg === '-o') {
+      outPath = requireValue(args, ++i, arg);
+    } else {
+      process.stderr.write(`Unknown option for export-schema: ${arg}\n`);
+      return 2;
+    }
+  }
+
+  if (!format || !isSchemaFormat(format)) {
+    process.stderr.write(
+      `Invalid or missing --format. Expected one of: ${SCHEMA_FORMATS.join(', ')}.\n`,
+    );
+    return 2;
+  }
+
+  try {
+    const exporter = new TypedConfigSchemaExporter();
+    if (outPath) {
+      const files = await exporter.writeToDisk(format, outPath);
+      process.stdout.write(`Exported ${format} schema to ${files.join(', ')}\n`);
+    } else if (format === 'cue') {
+      process.stdout.write(exporter.exportCue());
+    } else {
+      process.stdout.write(`${JSON.stringify(exporter.exportDhall(), null, 2)}\n`);
+    }
+    return 0;
+  } catch (error) {
+    process.stderr.write(`${message(error)}\n`);
+    return 2;
+  }
 }

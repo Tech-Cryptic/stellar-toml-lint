@@ -1,9 +1,15 @@
-import { defineConfig } from 'vitest/config';
+import { configDefaults, defineConfig } from 'vitest/config';
 
 export default defineConfig({
   test: {
-    // Many suites spawn the built CLI as a subprocess (often several times per
-    // test); the 5s default regularly trips on loaded or cold CI runners.
-    testTimeout: 15_000,
+    // Several suites spawn the built CLI for each case. On a loaded machine
+    // that legitimately takes longer than Vitest's 5s default, so a timeout is
+    // not a signal that the assertion failed.
+    testTimeout: 20000,
+    hookTimeout: 20000,
+    // `tests` is a symlink to `test`. Collecting both runs every suite twice,
+    // concurrently, against the same fixture files, which makes suites that
+    // write fixtures race each other.
+    exclude: [...configDefaults.exclude, 'tests/**'],
   },
 });
