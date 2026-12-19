@@ -167,7 +167,14 @@ import { runLspServer } from './lsp/server.js';
 import { startSmartWatch } from './watcher/smart-watch.js';
 import { getTomlJsonSchema } from './schema.js';
 import { generateCompletion, isCompletionShell } from './completion.js';
-import { discoverWorkspaces, formatWorkspaceSummaryTable } from './cli/workspaceDiscovery.js';
+import {
+  IncrementalLintCache,
+  computeContentHash,
+  computeConfigHash,
+  isCacheBypassed,
+  DEFAULT_CACHE_LOCATION,
+  DEFAULT_CACHE_STRATEGY,
+} from './cli/lintCache.js';
 import {
   BACKUP_SUFFIX,
   installHook,
@@ -231,6 +238,10 @@ interface Cli {
   paths: string[];
   workspace?: string;
   workspaces?: boolean;
+  cache?: boolean;
+  cacheLocation?: string;
+  cacheStrategy?: 'content' | 'metadata';
+  noCache?: boolean;
   domain?: string;
   format: Format;
   formatFile: boolean;
@@ -368,6 +379,13 @@ OPTIONS
                           or pr-comment (for the aggregate pull-request comment)
       --workspace <name>  Filter to a specific workspace package name.
       --workspaces        Discover and lint all workspace packages.
+      --cache             Enable incremental content-hash lint cache.
+      --cache-location <path>
+                          Path to the cache file (default: .stellartomllintcache).
+      --cache-strategy <s>
+                          Cache strategy: content (hash-based, default) or
+                          metadata (mtime-based).
+      --no-cache          Disable the lint cache entirely.
       --format-file       Rewrite files in place: SEP-1 field order, consistent
                           quoting, comments preserved. Distinct from --format
                           (a reporter).
@@ -1080,6 +1098,24 @@ async function main(argv: string[]): Promise<number> {
           return 0;
         }
 
+        // Set up incremental cache if enabled
+        const cacheEnabled = cli.cache === true || cli.cacheLocation !== undefined;
+        const cacheBypassed = isCacheBypassed({
+          domain: cli.domain,
+          checkNetwork: cli.checkNetwork,
+          noCache: cli.noCache,
+          cache: cli.cache,
+        });
+        const lintCache = cacheEnabled && !cacheBypassed
+          ? new IncrementalLintCache({
+              location: cli.cacheLocation || DEFAULT_CACHE_LOCATION,
+              strategy: cli.cacheStrategy || DEFAULT_CACHE_STRATEGY,
+              version: VERSION,
+              noCache: false,
+            })
+          : null;
+        if (lintCache) await lintCache.load();
+
         for (const path of paths) {
           const config = await loadConfig(path === '-' ? process.cwd() : dirname(resolve(path)));
           const fileStrict = cli.strict || config.strict;
@@ -1107,14 +1143,34 @@ async function main(argv: string[]): Promise<number> {
             }
           }
 
-          let fileResult = lint(source, {
-            strict: fileStrict,
-            rules,
-            checkNetwork: cli.checkNetwork,
-            ...(cli.mockFixtures === undefined ? {} : { mockFixtures: cli.mockFixtures }),
-            ...(cli.domain ? { domain: cli.domain } : {}),
-            ...otelRuleHook,
-          });
+          // Check cache before linting
+          let fileResult: LintResult | undefined;
+          if (lintCache && path !== '-') {
+            const contentHash = computeContentHash(source);
+            const configHash = computeConfigHash(config);
+            const cached = lintCache.get(path, contentHash, configHash);
+            if (cached) {
+              fileResult = cached;
+            }
+          }
+
+          if (!fileResult) {
+            fileResult = lint(source, {
+              strict: fileStrict,
+              rules,
+              checkNetwork: cli.checkNetwork,
+              ...(cli.mockFixtures === undefined ? {} : { mockFixtures: cli.mockFixtures }),
+              ...(cli.domain ? { domain: cli.domain } : {}),
+              ...otelRuleHook,
+            });
+
+            // Cache the result
+            if (lintCache && path !== '-') {
+              const contentHash = computeContentHash(source);
+              const configHash = computeConfigHash(config);
+              lintCache.set(path, contentHash, configHash, fileResult);
+            }
+          }
 
           if (
             fileResult.parsed &&
@@ -1610,6 +1666,8 @@ async function main(argv: string[]): Promise<number> {
             });
           }
         }
+        // Save cache after processing all files
+        if (lintCache) await lintCache.save();
       }
     } catch (error) {
       process.stderr.write(`${message(error)}\n`);
@@ -2391,6 +2449,22 @@ function parseArgs(argv: string[]): Cli | 'handled' {
 
       case '--workspaces':
         cli.workspaces = true;
+        break;
+
+      case '--cache':
+        cli.cache = true;
+        break;
+
+      case '--cache-location':
+        cli.cacheLocation = requireValue(argv, ++i, arg);
+        break;
+
+      case '--cache-strategy':
+        cli.cacheStrategy = requireValue(argv, ++i, arg) as 'content' | 'metadata';
+        break;
+
+      case '--no-cache':
+        cli.noCache = true;
         break;
 
       case '--strict':
