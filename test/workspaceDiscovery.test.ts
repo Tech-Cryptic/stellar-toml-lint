@@ -1,7 +1,7 @@
 import { afterAll, describe, expect, it } from 'vitest';
 import { mkdir, mkdtemp, rm, writeFile, symlink } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { dirname, join } from 'node:path';
+import { join } from 'node:path';
 import {
   parsePnpmWorkspace,
   parsePackageJsonWorkspaces,
@@ -372,6 +372,19 @@ describe('discoverWorkspaces', () => {
     expect(result.allTomlFiles.length).toBe(1);
   });
 
+  it('includes TOML files at the workspace root', async () => {
+    const dir = await tempDir();
+    await writeFile(
+      join(dir, 'package.json'),
+      JSON.stringify({ name: 'root', workspaces: ['packages/*'] }),
+    );
+    await writeFile(join(dir, 'stellar.toml'), 'VERSION = "1.0.0"\n');
+
+    const result = await discoverWorkspaces({ root: dir });
+
+    expect(result.allTomlFiles).toEqual([join(dir, 'stellar.toml')]);
+  });
+
   it('discovers pnpm workspaces', async () => {
     const dir = await tempDir();
     await writeFile(join(dir, 'pnpm-workspace.yaml'), "packages:\n  - 'packages/*'\n");
@@ -414,14 +427,20 @@ describe('discoverWorkspaces', () => {
 
   it('applies hierarchical config inheritance', async () => {
     const dir = await tempDir();
-    await writeFile(join(dir, '.stellartomlrc.json'), JSON.stringify({ strict: true, maxWarnings: 5 }));
+    await writeFile(
+      join(dir, '.stellartomlrc.json'),
+      JSON.stringify({ strict: true, maxWarnings: 5 }),
+    );
     await writeFile(
       join(dir, 'package.json'),
       JSON.stringify({ name: 'root', workspaces: ['packages/*'] }),
     );
     await mkdir(join(dir, 'packages', 'a'), { recursive: true });
     await writeFile(join(dir, 'packages', 'a', 'package.json'), JSON.stringify({ name: 'pkg-a' }));
-    await writeFile(join(dir, 'packages', 'a', '.stellartomlrc.json'), JSON.stringify({ strict: false }));
+    await writeFile(
+      join(dir, 'packages', 'a', '.stellartomlrc.json'),
+      JSON.stringify({ strict: false }),
+    );
 
     const result = await discoverWorkspaces({ root: dir });
     expect(result.packages.length).toBe(1);
@@ -491,9 +510,7 @@ describe('filterWorkspaces', () => {
   });
 
   it('returns all when no match', () => {
-    const packages = [
-      { name: 'pkg-a', path: '/a', root: '/', relativePath: 'a', tomlFiles: [] },
-    ];
+    const packages = [{ name: 'pkg-a', path: '/a', root: '/', relativePath: 'a', tomlFiles: [] }];
     const result = filterWorkspaces(packages, 'nonexistent');
     expect(result.length).toBe(0);
   });
@@ -506,8 +523,22 @@ describe('formatWorkspaceSummaryTable', () => {
       manifestType: 'npm' as const,
       memberGlobs: ['packages/*'],
       packages: [
-        { name: 'pkg-a', path: '/root/packages/a', root: '/root', relativePath: 'packages/a', tomlFiles: ['stellar.toml'], config: {} },
-        { name: 'pkg-b', path: '/root/packages/b', root: '/root', relativePath: 'packages/b', tomlFiles: [], config: undefined },
+        {
+          name: 'pkg-a',
+          path: '/root/packages/a',
+          root: '/root',
+          relativePath: 'packages/a',
+          tomlFiles: ['stellar.toml'],
+          config: {},
+        },
+        {
+          name: 'pkg-b',
+          path: '/root/packages/b',
+          root: '/root',
+          relativePath: 'packages/b',
+          tomlFiles: [],
+          config: undefined,
+        },
       ],
       allTomlFiles: ['stellar.toml'],
       symlinkCycles: [],

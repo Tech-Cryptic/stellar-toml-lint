@@ -15,9 +15,9 @@
  * reporting per-package summary tables.
  */
 
-import { readFile, readdir, stat, realpath } from 'node:fs/promises';
-import { join, resolve, dirname, basename, relative } from 'node:path';
-import { homedir } from 'node:os';
+import { lstat, readFile, readdir, realpath, stat } from 'node:fs/promises';
+import type { Dirent } from 'node:fs';
+import { basename, join, relative, resolve } from 'node:path';
 
 /** A discovered workspace package. */
 export interface WorkspacePackage {
@@ -79,9 +79,7 @@ const CONFIG_FILENAME = '.stellartomlrc.json';
 /**
  * Parse pnpm-workspace.yaml and extract workspace member globs.
  */
-export async function parsePnpmWorkspace(
-  root: string,
-): Promise<string[]> {
+export async function parsePnpmWorkspace(root: string): Promise<string[]> {
   const filePath = join(root, MANIFEST_FILES.pnpm);
   try {
     const content = await readFile(filePath, 'utf8');
@@ -100,7 +98,13 @@ export async function parsePnpmWorkspace(
         continue;
       }
       if (inPackages) {
-        if (trimmed === '' || (line.length > 0 && !line.startsWith(' ') && !line.startsWith('\t') && !trimmed.startsWith('-'))) {
+        if (
+          trimmed === '' ||
+          (line.length > 0 &&
+            !line.startsWith(' ') &&
+            !line.startsWith('\t') &&
+            !trimmed.startsWith('-'))
+        ) {
           inPackages = false;
           continue;
         }
@@ -119,9 +123,7 @@ export async function parsePnpmWorkspace(
 /**
  * Parse package.json workspaces field.
  */
-export async function parsePackageJsonWorkspaces(
-  root: string,
-): Promise<string[]> {
+export async function parsePackageJsonWorkspaces(root: string): Promise<string[]> {
   const filePath = join(root, MANIFEST_FILES.npm);
   try {
     const content = await readFile(filePath, 'utf8');
@@ -141,9 +143,7 @@ export async function parsePackageJsonWorkspaces(
 /**
  * Parse Cargo.toml [workspace].members field.
  */
-export async function parseCargoWorkspace(
-  root: string,
-): Promise<string[]> {
+export async function parseCargoWorkspace(root: string): Promise<string[]> {
   const filePath = join(root, MANIFEST_FILES.cargo);
   try {
     const content = await readFile(filePath, 'utf8');
@@ -251,10 +251,7 @@ export async function getWorkspaceMemberGlobs(
  * Expand workspace member globs into actual directory paths.
  * Handles negation patterns (!excluded/**).
  */
-export async function expandWorkspaceGlobs(
-  root: string,
-  globs: string[],
-): Promise<string[]> {
+export async function expandWorkspaceGlobs(root: string, globs: string[]): Promise<string[]> {
   const included: string[] = [];
   const excluded: string[] = [];
 
@@ -304,15 +301,12 @@ export async function expandWorkspaceGlobs(
  * Simple glob pattern expansion for workspace members.
  * Supports * and ** patterns.
  */
-async function expandGlobPattern(
-  root: string,
-  pattern: string,
-): Promise<string[]> {
+async function expandGlobPattern(root: string, pattern: string): Promise<string[]> {
   const normalized = pattern.replace(/\\/g, '/');
   const parts = normalized.split('/');
   const results: string[] = [];
 
-  async function walk(current: string, remaining: string[], visited: Set<string>): Promise<void> {
+  async function walk(current: string, remaining: string[]): Promise<void> {
     if (remaining.length === 0) {
       // Check if current is a directory
       try {
@@ -331,12 +325,12 @@ async function expandGlobPattern(
 
     if (head === '**') {
       // Match zero or more directories
-      await walk(current, tail, visited);
+      await walk(current, tail);
       try {
         const entries = await readdir(current, { withFileTypes: true });
         for (const entry of entries) {
           if (entry.isDirectory() && !entry.name.startsWith('.')) {
-            await walk(join(current, entry.name), remaining, visited);
+            await walk(join(current, entry.name), remaining);
           }
         }
       } catch {
@@ -346,10 +340,11 @@ async function expandGlobPattern(
     }
 
     try {
-      const entries = await readdir(current, { withFileTypes: true });        const regex = globToRegex(head);
-        for (const entry of entries) {
-          if (regex.test(String(entry.name)) && entry.isDirectory()) {
-          await walk(join(current, String(entry.name)), tail, visited);
+      const entries = await readdir(current, { withFileTypes: true });
+      const regex = globToRegex(head);
+      for (const entry of entries) {
+        if (regex.test(String(entry.name)) && entry.isDirectory()) {
+          await walk(join(current, String(entry.name)), tail);
         }
       }
     } catch {
@@ -357,10 +352,7 @@ async function expandGlobPattern(
     }
   }
 
-  // Track visited paths for symlink cycle detection
-  const visited = new Set<string>();
-
-  await walk(root, parts, visited);
+  await walk(root, parts);
   return results;
 }
 
@@ -381,21 +373,6 @@ function globToRegex(pattern: string): RegExp {
     }
   }
   return new RegExp(`^${source}$`);
-}
-
-/**
- * Check if a path matches a glob pattern.
- */
-function matchGlob(path: string, pattern: string, root: string): boolean {
-  const relativePath = relative(root, path).replace(/\\/g, '/');
-  const regex = globToRegex(pattern);
-  // Handle ** in patterns
-  if (pattern.includes('**')) {
-    // Simplified: check if relative path matches the non-glob parts
-    const cleanPattern = pattern.replace(/\*\*/g, '').replace(/\*/g, '');
-    return relativePath.includes(cleanPattern.replace(/\//g, ''));
-  }
-  return regex.test(relativePath.split('/')[0] || '');
 }
 
 /**
@@ -430,9 +407,9 @@ export async function walkWithSymlinkProtection(
     }
     visited.add(realPath);
 
-    let entries: Awaited<ReturnType<typeof readdir>>;
+    let entries: Dirent[];
     try {
-      entries = await readdir(current, { withFileTypes: true }) as any;
+      entries = await readdir(current, { withFileTypes: true });
     } catch {
       visited.delete(realPath);
       return;
@@ -450,7 +427,7 @@ export async function walkWithSymlinkProtection(
         // Check if it's a symlink
         let isSymlink = false;
         try {
-          const s = await stat(fullPath);
+          const s = await lstat(fullPath);
           isSymlink = s.isSymbolicLink();
         } catch {
           // Not accessible
@@ -527,7 +504,7 @@ export async function mergeConfig(
       if (key === 'rules' && typeof value === 'object' && value !== null) {
         // Deep merge rules: package rules override root rules
         result.rules = {
-          ...(result.rules as Record<string, unknown> || {}),
+          ...((result.rules as Record<string, unknown>) || {}),
           ...(value as Record<string, unknown>),
         };
       } else {
@@ -542,9 +519,7 @@ export async function mergeConfig(
 /**
  * Load config from a directory if it exists.
  */
-export async function loadConfigFromDir(
-  dir: string,
-): Promise<Record<string, unknown> | null> {
+export async function loadConfigFromDir(dir: string): Promise<Record<string, unknown> | null> {
   const configPath = join(dir, CONFIG_FILENAME);
   try {
     const content = await readFile(configPath, 'utf8');
@@ -571,7 +546,6 @@ export async function discoverWorkspaces(
 
   // Build package list
   const packages: WorkspacePackage[] = [];
-  const allTomlFiles: string[] = [];
   const allCycles: string[] = [];
 
   for (const memberDir of memberDirs) {
@@ -588,14 +562,6 @@ export async function discoverWorkspaces(
         if (nameMatch && nameMatch[1]) name = nameMatch[1];
       } catch {
         // Use directory name
-      }
-    }
-
-    // Apply filter
-    if (options.filter && name !== options.filter) {
-      // Also check if the filter matches a partial name
-      if (!name.includes(options.filter)) {
-        continue;
       }
     }
 
@@ -617,22 +583,26 @@ export async function discoverWorkspaces(
       config: mergedConfig,
       tomlFiles,
     });
-
-    allTomlFiles.push(...tomlFiles);
   }
 
   // Also discover toml files at root level (if not already covered)
-  const { files: rootTomlFiles, cycles: rootCycles } = await walkWithSymlinkProtection(root, TOML_PATTERNS, { maxDepth: 1 });
+  const { files: rootTomlFiles, cycles: rootCycles } = await walkWithSymlinkProtection(
+    root,
+    TOML_PATTERNS,
+    { maxDepth: 0 },
+  );
   allCycles.push(...rootCycles);
-
-  // Remove duplicates from allTomlFiles
+  const selectedPackages =
+    options.filter === undefined ? packages : filterWorkspaces(packages, options.filter);
+  const allTomlFiles = selectedPackages.flatMap((pkg) => pkg.tomlFiles);
+  if (options.filter === undefined) allTomlFiles.push(...rootTomlFiles);
   const uniqueTomlFiles = [...new Set(allTomlFiles)].sort();
 
   return {
     root,
     manifestType: type,
     memberGlobs: globs,
-    packages,
+    packages: selectedPackages,
     allTomlFiles: uniqueTomlFiles,
     symlinkCycles: [...new Set(allCycles)],
   };
@@ -641,10 +611,10 @@ export async function discoverWorkspaces(
 /**
  * Filter workspaces by name.
  */
-export function filterWorkspaces(
-  packages: WorkspacePackage[],
-  filter: string,
-): WorkspacePackage[] {
+export function filterWorkspaces(packages: WorkspacePackage[], filter: string): WorkspacePackage[] {
+  const exactMatches = packages.filter((pkg) => pkg.name === filter);
+  if (exactMatches.length > 0) return exactMatches;
+
   return packages.filter(
     (pkg) => pkg.name === filter || pkg.name.includes(filter) || pkg.relativePath.includes(filter),
   );
@@ -653,24 +623,16 @@ export function filterWorkspaces(
 /**
  * Format per-package summary table.
  */
-export function formatWorkspaceSummaryTable(
-  result: WorkspaceDiscoveryResult,
-): string {
+export function formatWorkspaceSummaryTable(result: WorkspaceDiscoveryResult): string {
   const lines: string[] = [];
   lines.push('Workspace Summary:');
   lines.push('─'.repeat(60));
-  lines.push(
-    'Package'.padEnd(30) + 'Toml Files'.padEnd(15) + 'Config',
-  );
+  lines.push('Package'.padEnd(30) + 'Toml Files'.padEnd(15) + 'Config');
   lines.push('─'.repeat(60));
 
   for (const pkg of result.packages) {
     const configStatus = pkg.config ? '✓' : '-';
-    lines.push(
-      pkg.name.padEnd(30) +
-        String(pkg.tomlFiles.length).padEnd(15) +
-        configStatus,
-    );
+    lines.push(pkg.name.padEnd(30) + String(pkg.tomlFiles.length).padEnd(15) + configStatus);
   }
 
   lines.push('─'.repeat(60));

@@ -10,6 +10,7 @@ import { readFile, writeFile } from 'node:fs/promises';
 import { basename, dirname, resolve } from 'node:path';
 import process from 'node:process';
 import { assertKnownRule, loadConfig } from './config.js';
+import type { ProjectConfig } from './config.js';
 import { compareToml, formatDiff, hasBreakingChanges } from './diff.js';
 import { lint, lintDomain, finalize, followTomlPointers } from './lint.js';
 import { checkNetworkAccounts } from './network-checks.js';
@@ -167,7 +168,11 @@ import { runLspServer } from './lsp/server.js';
 import { startSmartWatch } from './watcher/smart-watch.js';
 import { getTomlJsonSchema } from './schema.js';
 import { generateCompletion, isCompletionShell } from './completion.js';
-import { discoverWorkspaces, formatWorkspaceSummaryTable } from './cli/workspaceDiscovery.js';
+import {
+  discoverWorkspaces,
+  formatWorkspaceSummaryTable,
+  loadConfigFromDir,
+} from './cli/workspaceDiscovery.js';
 import {
   BACKUP_SUFFIX,
   installHook,
@@ -231,6 +236,7 @@ interface Cli {
   paths: string[];
   workspace?: string;
   workspaces?: boolean;
+  workspaceConfigs?: Map<string, ProjectConfig>;
   domain?: string;
   format: Format;
   formatFile: boolean;
@@ -670,6 +676,66 @@ async function main(argv: string[]): Promise<number> {
     return runHookCommand(cli);
   }
 
+  if (cli.workspaces || cli.workspace !== undefined) {
+    if (cli.paths.length > 0) {
+      process.stderr.write('--workspace and --workspaces cannot be combined with file paths.\n');
+      return 2;
+    }
+
+    try {
+      const workspace = await discoverWorkspaces({
+        root: process.cwd(),
+        ...(cli.workspace === undefined ? {} : { filter: cli.workspace }),
+      });
+      if (workspace.manifestType === 'none') {
+        process.stderr.write('No supported workspace manifest found in the current directory.\n');
+        return 2;
+      }
+      if (workspace.packages.length === 0) {
+        process.stderr.write(
+          cli.workspace === undefined
+            ? 'No workspace packages were found.\n'
+            : `No workspace package matched "${cli.workspace}".\n`,
+        );
+        return 2;
+      }
+      if (workspace.allTomlFiles.length === 0) {
+        process.stderr.write(
+          'No stellar.toml files were found in the selected workspace packages.\n',
+        );
+        return 2;
+      }
+
+      const rootConfig = await loadConfig(workspace.root);
+      cli.workspaceConfigs = new Map();
+      for (const pkg of workspace.packages) {
+        const packageConfigFile = await loadConfigFromDir(pkg.path);
+        const packageConfig = await loadConfig(pkg.path);
+        const maxWarnings =
+          packageConfigFile?.maxWarnings === undefined
+            ? rootConfig.maxWarnings
+            : packageConfig.maxWarnings;
+        const mergedConfig: ProjectConfig = {
+          rules: { ...rootConfig.rules, ...packageConfig.rules },
+          strict:
+            packageConfigFile?.strict === undefined ? rootConfig.strict : packageConfig.strict,
+          ...(maxWarnings === undefined ? {} : { maxWarnings }),
+        };
+        for (const path of pkg.tomlFiles) {
+          cli.workspaceConfigs.set(resolve(path), mergedConfig);
+        }
+      }
+
+      cli.paths = workspace.allTomlFiles;
+      if (cli.format === 'text') {
+        process.stdout.write(formatWorkspaceSummaryTable(workspace));
+      }
+    } catch (error) {
+      process.stderr.write(`${message(error)}\n`);
+      return 2;
+    }
+  }
+
   if (cli.formatFile) return formatFiles(cli);
   if (cli.formatStyle !== undefined) return formatStyleFiles(cli);
   if (cli.semanticHash) return printSemanticHashes(cli);
@@ -1062,7 +1128,9 @@ async function main(argv: string[]): Promise<number> {
 
         if (cli.fix && cli.dryRun) {
           for (const path of paths) {
-            const config = await loadConfig(path === '-' ? process.cwd() : dirname(resolve(path)));
+            const config =
+              cli.workspaceConfigs?.get(resolve(path)) ??
+              (await loadConfig(path === '-' ? process.cwd() : dirname(resolve(path))));
             const rules = { ...config.rules, ...cli.rules };
             const source = path === '-' ? await readStdin() : await readFile(path, 'utf8');
             const fileResult = lint(source, { rules });
@@ -1081,7 +1149,9 @@ async function main(argv: string[]): Promise<number> {
         }
 
         for (const path of paths) {
-          const config = await loadConfig(path === '-' ? process.cwd() : dirname(resolve(path)));
+          const config =
+            cli.workspaceConfigs?.get(resolve(path)) ??
+            (await loadConfig(path === '-' ? process.cwd() : dirname(resolve(path))));
           const fileStrict = cli.strict || config.strict;
           strict = strict || config.strict;
           maxWarnings ??= config.maxWarnings;

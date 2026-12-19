@@ -1,6 +1,6 @@
-import { describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { execFile, spawn } from 'node:child_process';
-import { mkdtemp, readFile, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { promisify } from 'node:util';
 import { fileURLToPath } from 'node:url';
@@ -16,10 +16,12 @@ const fixture = (name: string): string => join(here, 'fixtures', name);
 async function cli(
   args: string[],
   input?: string,
+  cwd?: string,
 ): Promise<{ code: number; stdout: string; stderr: string }> {
   if (input !== undefined) {
     return new Promise((resolve) => {
       const child = spawn('node', [CLI, ...args], {
+        ...(cwd === undefined ? {} : { cwd }),
         env: { ...process.env, NO_COLOR: '1' },
       });
       let stdout = '';
@@ -36,6 +38,7 @@ async function cli(
   }
   try {
     const { stdout, stderr } = await run('node', [CLI, ...args], {
+      ...(cwd === undefined ? {} : { cwd }),
       env: { ...process.env, NO_COLOR: '1' },
     });
     return { code: 0, stdout, stderr };
@@ -310,6 +313,79 @@ describe('cli', () => {
     ]);
     expect(code).toBe(2);
     expect(stderr).toContain('--mock-fixtures directory');
+  });
+});
+
+describe('cli workspaces', () => {
+  let root: string;
+
+  beforeEach(async () => {
+    root = await mkdtemp(join(tmpdir(), 'stellar-toml-cli-workspaces-'));
+  });
+
+  afterEach(async () => {
+    await rm(root, { recursive: true, force: true });
+  });
+
+  it('discovers and lints all workspace packages', async () => {
+    await writeFile(
+      join(root, 'package.json'),
+      JSON.stringify({ name: 'root', workspaces: ['packages/*'] }),
+    );
+    const packageDir = join(root, 'packages', 'valid');
+    await mkdir(packageDir, { recursive: true });
+    await writeFile(join(packageDir, 'package.json'), JSON.stringify({ name: 'valid-package' }));
+    await writeFile(
+      join(packageDir, 'stellar.toml'),
+      await readFile(fixture('valid.toml'), 'utf8'),
+    );
+
+    const { code, stdout } = await cli(['--workspaces'], undefined, root);
+
+    expect(code).toBe(0);
+    expect(stdout).toContain('valid-package');
+    expect(stdout).toContain('No SEP-1 issues found');
+  });
+
+  it('filters workspace packages by name', async () => {
+    await writeFile(
+      join(root, 'package.json'),
+      JSON.stringify({ name: 'root', workspaces: ['packages/*'] }),
+    );
+    const validDir = join(root, 'packages', 'valid');
+    const invalidDir = join(root, 'packages', 'invalid');
+    await mkdir(validDir, { recursive: true });
+    await mkdir(invalidDir, { recursive: true });
+    await writeFile(join(validDir, 'package.json'), JSON.stringify({ name: 'valid-package' }));
+    await writeFile(join(validDir, 'stellar.toml'), await readFile(fixture('valid.toml'), 'utf8'));
+    await writeFile(join(invalidDir, 'package.json'), JSON.stringify({ name: 'invalid-package' }));
+    await writeFile(
+      join(invalidDir, 'stellar.toml'),
+      await readFile(fixture('broken.toml'), 'utf8'),
+    );
+
+    const { code, stdout } = await cli(['--workspace', 'valid-package'], undefined, root);
+
+    expect(code).toBe(0);
+    expect(stdout).toContain('valid-package');
+    expect(stdout).not.toContain('invalid-package');
+  });
+
+  it('inherits root config while applying package overrides', async () => {
+    await writeFile(
+      join(root, 'package.json'),
+      JSON.stringify({ name: 'root', workspaces: ['packages/*'] }),
+    );
+    await writeFile(join(root, '.stellartomlrc.json'), JSON.stringify({ maxWarnings: 0 }));
+    const packageDir = join(root, 'packages', 'valid');
+    await mkdir(packageDir, { recursive: true });
+    await writeFile(join(packageDir, 'package.json'), JSON.stringify({ name: 'valid-package' }));
+    await writeFile(join(packageDir, '.stellartomlrc.json'), JSON.stringify({ strict: false }));
+    await writeFile(join(packageDir, 'stellar.toml'), 'VERSION = "two"\n');
+
+    const { code } = await cli(['--workspaces'], undefined, root);
+
+    expect(code).toBe(1);
   });
 });
 
