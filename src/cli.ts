@@ -167,6 +167,7 @@ import { runLspServer } from './lsp/server.js';
 import { startSmartWatch } from './watcher/smart-watch.js';
 import { getTomlJsonSchema } from './schema.js';
 import { generateCompletion, isCompletionShell } from './completion.js';
+import { discoverWorkspaces, formatWorkspaceSummaryTable } from './cli/workspaceDiscovery.js';
 import {
   BACKUP_SUFFIX,
   installHook,
@@ -228,6 +229,8 @@ interface Cli {
   exportAnchorTests?: string;
   noSuggestions?: boolean;
   paths: string[];
+  workspace?: string;
+  workspaces?: boolean;
   domain?: string;
   format: Format;
   formatFile: boolean;
@@ -363,6 +366,8 @@ OPTIONS
                           html, checkstyle, markdown (for GitHub step
                           summaries), sonar (SonarQube Generic Issue Data),
                           or pr-comment (for the aggregate pull-request comment)
+      --workspace <name>  Filter to a specific workspace package name.
+      --workspaces        Discover and lint all workspace packages.
       --format-file       Rewrite files in place: SEP-1 field order, consistent
                           quoting, comments preserved. Distinct from --format
                           (a reporter).
@@ -2379,6 +2384,14 @@ function parseArgs(argv: string[]): Cli | 'handled' {
         cli.diffStyle = value;
         break;
       }
+
+      case '--workspace':
+        cli.workspace = requireValue(argv, ++i, arg);
+        break;
+
+      case '--workspaces':
+        cli.workspaces = true;
+        break;
 
       case '--strict':
         cli.strict = true;
